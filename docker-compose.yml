@@ -5,7 +5,7 @@
 # Public images from Docker Hub.
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     command: ["postgres", "-p", "5441"]
     environment:
       POSTGRES_USER: strata_ingest
