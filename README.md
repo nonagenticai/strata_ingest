@@ -405,9 +405,13 @@ outbox. Contract: billing-service `docs/EMITTER_GUIDE.md`.
 - **Fairness**: workers claim the step of the job with the fewest running steps first, then the oldest.
 - **Deadlines** count work only: waiting for a provider permit/rpm slot, the pod's Convert slot or a storage
   upload slot is excluded and bounded on its own (30 min → `slot_wait_timeout`, retried).
-- **Large documents**: `MAX_PDF_PAGES` 500 (docling is asked for at most one page more); docling timeout 1800 s,
-  its answer is capped at 512 MiB (`conversion_too_large`); one Convert (or docling-cpu OCR batch) runs per pod at
-  a time; docling-cpu OCR runs in batches of ≤ 8 pages like the provider path.
+- **Large documents**: `MAX_PDF_PAGES` 500 (docling is asked for at most one page more);
+  `CONVERT_PAGES_PER_WINDOW` (`STRATA_INGEST_CONVERT_PAGES_PER_WINDOW`, default 32) — Convert sends docling one
+  window of at most that many pages per request and joins the windows on the page-break marker, because docling
+  holds every page of a request in memory (one request for a 393-page book OOM-killed the 3 GiB sidecar,
+  2026-12-06). docling timeout 1800 s per window, its answer is capped at 512 MiB (`conversion_too_large`); one
+  Convert (or docling-cpu OCR batch) runs per pod at a time; docling-cpu OCR runs in batches of ≤ 8 pages like
+  the provider path.
 - **storage_service**: at most 2 uploads in flight per pod (storage-api buffers bodies in a 256 Mi pod).
 - **Discover** (crawl / sitemap parents): deadline 3600 s; crawl ≤ 200 pages (≤ 1000 followed links kept per
   page), sitemap ≤ 1000 URLs from ≤ 50 sitemap documents (≤ 49 nested sitemaps queued, ≤ 50 000 `<loc>`s read per

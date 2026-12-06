@@ -16,6 +16,12 @@ pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = STORAGE_SCAN_LIMIT_BYTES;
 /// pages keeps a born-digital conversion inside docling's 1800 s timeout (rulings R37). Convert
 /// asks docling for at most one page past this, so a bigger PDF fails fast `too_many_pages`.
 pub const DEFAULT_MAX_PDF_PAGES: u32 = 500;
+/// Pages per docling request in Convert. docling holds every page of the request it is
+/// converting (its layout rasterises all of them), so a 393-page book in ONE request outgrew
+/// the 3 GiB sidecar limit and was OOM-killed (measured 2026-12-06: exit 137 three seconds
+/// into the conversion of a 3.7 MiB, 393-page PDF). 32 pages is a thirteenth of a book of that
+/// size: the peak is the model baseline plus a window, not the whole document.
+pub const DEFAULT_CONVERT_PAGES_PER_WINDOW: u32 = 32;
 pub const DEFAULT_MAX_AUDIO_SECONDS: u64 = 4 * 3600;
 /// A page with fewer non-whitespace chars (image tags ignored) in docling's output is "low text".
 pub const DEFAULT_OCR_MIN_CHARS_PER_PAGE: usize = 100;
@@ -82,9 +88,11 @@ pub const MAX_RELEASE_REFUNDS: i32 = 3;
 /// Working ceiling of one step run (time spent waiting for a shared slot excluded); past it the run is abandoned as Retryable `step_timeout`
 /// (a hung docling/provider call must not hold a worker for ever). Per kind, see
 /// [`step_deadline`].
-/// Above docling's 1800 s client timeout (`infra::docling::TIMEOUT`), so a slow conversion
-/// fails as a classified docling timeout, not as `step_timeout`.
-pub const STEP_DEADLINE_CONVERT_S: u64 = 1900;
+/// Above docling's 1800 s client timeout (`infra::docling::TIMEOUT`), so a slow window fails as
+/// a classified docling timeout, not as `step_timeout`. A PDF is converted in windows of
+/// [`Limits::convert_pages_per_window`] pages (up to 500 pages = 16 windows at the default), so
+/// the step ceiling covers the whole document, not one request.
+pub const STEP_DEADLINE_CONVERT_S: u64 = 3600;
 pub const STEP_DEADLINE_OCR_PAGES_S: u64 = 600;
 pub const STEP_DEADLINE_CAPTION_S: u64 = 120;
 pub const STEP_DEADLINE_TRANSCRIBE_SEGMENT_S: u64 = 600;
@@ -140,6 +148,10 @@ pub fn step_deadline(kind: crate::db::steps::StepKind) -> std::time::Duration {
 pub struct Limits {
     pub max_upload_bytes: u64,
     pub max_pdf_pages: u32,
+    /// Pages of a PDF converted by one docling request. docling's memory grows with the pages
+    /// in a request, so a whole book in one call OOM-kills the sidecar; Convert walks the
+    /// document in windows of this many pages instead.
+    pub convert_pages_per_window: u32,
     pub max_audio_seconds: u64,
     pub ocr_min_chars_per_page: usize,
     pub figure_min_bytes: u64,
@@ -155,6 +167,7 @@ impl Default for Limits {
         Limits {
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             max_pdf_pages: DEFAULT_MAX_PDF_PAGES,
+            convert_pages_per_window: DEFAULT_CONVERT_PAGES_PER_WINDOW,
             max_audio_seconds: DEFAULT_MAX_AUDIO_SECONDS,
             ocr_min_chars_per_page: DEFAULT_OCR_MIN_CHARS_PER_PAGE,
             figure_min_bytes: DEFAULT_FIGURE_MIN_BYTES,
@@ -174,6 +187,11 @@ impl Limits {
         let limits = Limits {
             max_upload_bytes: parse(env, "STRATA_INGEST_MAX_UPLOAD_BYTES", d.max_upload_bytes)?,
             max_pdf_pages: parse(env, "STRATA_INGEST_MAX_PDF_PAGES", d.max_pdf_pages)?,
+            convert_pages_per_window: parse(
+                env,
+                "STRATA_INGEST_CONVERT_PAGES_PER_WINDOW",
+                d.convert_pages_per_window,
+            )?,
             max_audio_seconds: parse(env, "STRATA_INGEST_MAX_AUDIO_SECONDS", d.max_audio_seconds)?,
             ocr_min_chars_per_page: parse(
                 env,
@@ -202,6 +220,10 @@ impl Limits {
             (
                 "STRATA_INGEST_MAX_PDF_PAGES",
                 u64::from(limits.max_pdf_pages),
+            ),
+            (
+                "STRATA_INGEST_CONVERT_PAGES_PER_WINDOW",
+                u64::from(limits.convert_pages_per_window),
             ),
             ("STRATA_INGEST_MAX_AUDIO_SECONDS", limits.max_audio_seconds),
             (
@@ -235,6 +257,13 @@ impl Limits {
                 "STRATA_INGEST_MAX_ATTEMPTS must be >= 1".to_string(),
             ));
         }
+        if limits.convert_pages_per_window > limits.max_pdf_pages.saturating_add(1) {
+            return Err(IngestError::Config(format!(
+                "STRATA_INGEST_CONVERT_PAGES_PER_WINDOW must be <= MAX_PDF_PAGES + 1 ({}), got {}",
+                limits.max_pdf_pages.saturating_add(1),
+                limits.convert_pages_per_window
+            )));
+        }
         Ok(limits)
     }
 }
@@ -245,7 +274,7 @@ mod tests {
     use crate::db::steps::StepKind;
 
     /// A step queued behind one maximal heavy-slot holder must get the slot before its wait
-    /// bound: the bound exceeds every holder's deadline (a Convert runs up to 1900 s).
+    /// bound: the bound exceeds every holder's deadline (a Convert runs up to 3600 s).
     #[test]
     fn slot_wait_bound_exceeds_every_heavy_slot_holder() {
         for kind in [StepKind::Convert, StepKind::OcrPages] {

@@ -796,7 +796,8 @@ async fn step_past_its_deadline_is_retried_as_step_timeout() {
     // Production ceilings, per kind.
     use strata_ingest::db::steps::StepKind;
     use strata_ingest::limits::step_deadline;
-    assert_eq!(step_deadline(StepKind::Convert), Duration::from_secs(1900));
+    // Above docling's 1800 s per-window timeout, and covering every window of a 500-page PDF.
+    assert_eq!(step_deadline(StepKind::Convert), Duration::from_secs(3600));
     assert_eq!(step_deadline(StepKind::Caption), Duration::from_secs(120));
     assert_eq!(step_deadline(StepKind::Scan), Duration::from_secs(300));
 }
@@ -1228,6 +1229,57 @@ async fn docling_fake(md: String) -> (String, Captured) {
                 ),
             )
             .with_state((captured.clone(), reply));
+    (spawn(app).await, captured)
+}
+
+/// A docling-serve stand-in that answers a `page_range` request with exactly that window of
+/// `pages` (whole-document numbering) and `document: null` for a window past the end — what
+/// docling does when a page range names pages the document does not have.
+async fn docling_windowed(pages: Vec<String>) -> (String, Captured) {
+    let captured: Captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/v1/convert/file",
+            post(
+                |State((cap, pages)): State<(Captured, Arc<Vec<String>>)>,
+                 headers: HeaderMap,
+                 body: Bytes| async move {
+                    let req = (headers, body.to_vec());
+                    cap.lock().await.push(req.clone());
+                    let range = form_field(&req, "page_range");
+                    let (first, last) = match range.as_slice() {
+                        [a, b] => (
+                            a.parse::<usize>().expect("page_range first"),
+                            b.parse::<usize>().expect("page_range last"),
+                        ),
+                        _ => (1, pages.len().max(1)),
+                    };
+                    let window: Vec<usize> = (first..=last).filter(|p| *p <= pages.len()).collect();
+                    if window.is_empty() {
+                        return axum::Json(json!({
+                            "document": null, "status": "success", "errors": [],
+                            "processing_time": 0.1, "timings": {}
+                        }));
+                    }
+                    let md = window
+                        .iter()
+                        .map(|p| pages[p - 1].clone())
+                        .collect::<Vec<_>>()
+                        .join(&format!("\n\n{PAGE_BREAK}\n\n"));
+                    let keys: serde_json::Map<String, Value> = window
+                        .iter()
+                        .map(|p| (p.to_string(), json!({"width": 612, "height": 792})))
+                        .collect();
+                    axum::Json(json!({
+                        "document": {"filename": "document.pdf", "md_content": md,
+                                     "json_content": {"pages": keys}},
+                        "status": "success", "errors": [],
+                        "processing_time": 0.1, "timings": {}
+                    }))
+                },
+            ),
+        )
+        .with_state((captured.clone(), Arc::new(pages)));
     (spawn(app).await, captured)
 }
 
@@ -1758,6 +1810,51 @@ async fn too_many_pages_fails_before_ocr() {
             .is_none()
     );
     assert!(meta.get("pages").is_none());
+}
+
+/// The OOM that started this (2026-12-06: a 393-page PDF in one docling request outgrew the
+/// 3 GiB sidecar): a PDF is converted in windows of `convert_pages_per_window` pages, one
+/// docling request each, and the windows join into the document's pages in order.
+#[tokio::test]
+async fn convert_walks_a_pdf_in_page_windows() {
+    let pages: Vec<String> = (1..=5).map(rich).collect();
+    let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
+    let (docling_url, docling) = docling_windowed(pages.clone()).await;
+    let mut cfg = config(&db, &storage, UNUSED_URL);
+    cfg.docling_url = docling_url;
+    cfg.limits = Limits {
+        convert_pages_per_window: 2,
+        ..Limits::default()
+    };
+    let ctx = Arc::new(Ctx::with_pool(db.pool.clone(), cfg).unwrap());
+
+    let job = upload_with(&ctx, "book.pdf", fixture("sample.pdf"), opts("off", false)).await;
+    run_jobs(&ctx, &db.pool, &[job]).await;
+
+    assert_eq!(job_row(&db.pool, job).await.0, "completed");
+    let ranges: Vec<Vec<String>> = docling
+        .lock()
+        .await
+        .iter()
+        .map(|r| form_field(r, "page_range"))
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![
+            vec!["1".to_string(), "2".to_string()],
+            vec!["3".to_string(), "4".to_string()],
+            vec!["5".to_string(), "6".to_string()],
+        ],
+        "one request per window, the whole book in none"
+    );
+
+    let cj = convert_json(&ctx, job).await;
+    let got = cj["pages"].as_array().expect("pages");
+    assert_eq!(got.len(), 5);
+    assert_eq!(got[4], json!(rich(5)), "the joined pages keep their order");
+    let out = convert_output(&db.pool, job).await;
+    assert_eq!(out["page_count"], 5);
+    assert_eq!(out["docling"]["windows"], 3);
 }
 
 fn data_uri(mime: &str, bytes: &[u8]) -> String {
