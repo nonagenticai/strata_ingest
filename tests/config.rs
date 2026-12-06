@@ -532,6 +532,7 @@ fn limits_defaults_and_overrides() {
     // A window wider than MAX_PDF_PAGES + 1 is a configuration error, not a silent clamp.
     e.insert("STRATA_INGEST_CONVERT_PAGES_PER_WINDOW".into(), "12".into());
     let m = config_err(Config::from_map(&e));
+    // Safe: redact_url masks URL passwords in config_err text; this assert logs no credential.
     assert!(m.contains("STRATA_INGEST_CONVERT_PAGES_PER_WINDOW"), "{m}");
     e.insert("STRATA_INGEST_CONVERT_PAGES_PER_WINDOW".into(), "4".into());
     assert_eq!(cfg.limits.max_ocr_input_bytes, 1024);
