@@ -242,6 +242,10 @@ impl DoclingClient {
         opts: DoclingOpts,
     ) -> Result<DoclingResult, StepError> {
         let len = bytes.len() as u64;
+        // A window request may name pages past the end of the document (the caller asks for its
+        // last window before it knows where the document ends); docling answers such a window
+        // with no document at all. That is "no pages here", not a failed conversion.
+        let windowed = opts.page_range.is_some();
         let file = Part::stream_with_length(reqwest::Body::from(bytes), len)
             .file_name(filename.to_string())
             .mime_str("application/octet-stream")
@@ -336,7 +340,18 @@ impl DoclingClient {
                     );
                 }
                 // Nothing to deliver; the same file converts to nothing again on a retry. A
-                // paginated input (a scan) without text is pages to OCR, not nothing.
+                // paginated input (a scan) without text is pages to OCR, not nothing. An empty
+                // WINDOW is the caller's page range landing past the document's last page and
+                // is returned as zero pages for the caller to stop on.
+                if markdown.trim().is_empty() && page_count == 0 && windowed {
+                    return Ok(DoclingResult {
+                        markdown,
+                        page_count: 0,
+                        status: parsed.status,
+                        errors,
+                        missing_pages,
+                    });
+                }
                 if markdown.trim().is_empty() && page_count == 0 {
                     return Err(step_err(
                         ErrorClass::InvalidRequest,

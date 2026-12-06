@@ -37,11 +37,11 @@ use crate::db::assets::{self, AssetKind, NewAsset};
 use crate::db::jobs::{self, Job};
 use crate::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
-use crate::infra::docling::DoclingOpts;
+use crate::infra::docling::{DoclingOpts, PAGE_BREAK};
 use crate::infra::storage::{ScanVerdict, StorageError};
 use crate::infra::strata::Origin;
 use crate::infra::webscraper::ScrapeOpts;
-use crate::limits::MAX_BUNDLE_BYTES;
+use crate::limits::{Limits, MAX_BUNDLE_BYTES};
 use crate::metering::Meter;
 use crate::providers::ocr::OcrInput;
 use crate::providers::registry::Resolved;
@@ -549,14 +549,110 @@ struct Options {
 ///   anything is stored or enqueued. Only a Pdf gets OCR pages.
 /// - Image: one page, the placeholder of the original itself; OCR of page 0 and a caption.
 ///
+/// Convert a PDF one window of `limits.convert_pages_per_window` pages per docling request,
+/// joining the windows' markdown on [`PAGE_BREAK`].
+///
+/// docling holds every page of the request it converts (layout rasterises all of them), so one
+/// request for a whole book outgrows the sidecar and is OOM-killed (measured 2026-12-06: exit
+/// 137 three seconds into a 393-page conversion under a 3 GiB limit). A window bounds both that
+/// memory and one request's wall time. docling reports whole-document page numbers for a
+/// `page_range` and pads each answer to exactly its page count, so the joined pages are the
+/// document's pages in order and `missing_pages` are already absolute.
+///
+/// Stops at the document's last page (reported pages fewer than requested, or none at all) or
+/// after asking for `max_pdf_pages + 1` pages — the same one-page-past-the-limit probe the
+/// single request made, so `too_many_pages` is still decided by the caller on the joined pages.
+async fn convert_pdf_windows(
+    ctx: &Ctx,
+    original: bytes::Bytes,
+    filename: &str,
+    limits: &Limits,
+) -> Result<(String, Value), StepError> {
+    let max = limits.max_pdf_pages.saturating_add(1);
+    let width = limits.convert_pages_per_window.max(1);
+    let mut first: u32 = 1;
+    let mut markdown = String::new();
+    let mut status = "success".to_string();
+    let mut errors: Vec<String> = Vec::new();
+    let mut missing: Vec<usize> = Vec::new();
+    let mut windows = 0usize;
+    loop {
+        let last = first.saturating_add(width - 1).min(max);
+        let r = ctx
+            .docling
+            .convert(
+                original.clone(),
+                filename,
+                DoclingOpts {
+                    do_ocr: false,
+                    force_ocr: false,
+                    ocr_engine: limits.docling_ocr_engine.clone(),
+                    page_range: Some((first, last)),
+                    embed_images: true,
+                },
+            )
+            .await?;
+        windows += 1;
+        if r.status != "success" {
+            status = r.status.clone();
+        }
+        for e in &r.errors {
+            errors.push(format!("p{first}-{last}: {e}"));
+        }
+        missing.extend(r.missing_pages.iter().copied());
+        if !r.markdown.is_empty() {
+            if !markdown.is_empty() {
+                markdown.push_str(&format!("\n\n{PAGE_BREAK}\n\n"));
+            }
+            markdown.push_str(&r.markdown);
+        }
+        if r.page_count == 0 {
+            // A window past the document's last page (no markdown), or a docling answer without
+            // page keys — the latter is taken as this window's pages, and the walk stops.
+            break;
+        }
+        let got = u32::try_from(r.page_count).unwrap_or(u32::MAX);
+        let last_page = first.saturating_add(got.saturating_sub(1));
+        if last_page >= max || got < last - first + 1 {
+            break; // the limit is reached, or the document ended inside this window
+        }
+        first = last_page + 1;
+    }
+    if markdown.trim().is_empty() {
+        return Err(err(
+            ErrorClass::InvalidRequest,
+            "empty_conversion",
+            "docling produced no pages for the PDF",
+        ));
+    }
+    Ok((
+        markdown,
+        json!({
+            "status": status,
+            "errors": errors,
+            "missing_pages": missing,
+            "windows": windows,
+        }),
+    ))
+}
+
+/// Turns the original into pages of markdown (artefact `convert.json`: `{"pages": [...]}`),
+/// stores the figures in storage_service, and enqueues the enrich steps (OcrPages, Caption) plus
+/// Bundle:
+/// - Text / Markdown: passed through as one page (no docling, no OCR).
+/// - Html / Docx / Pptx / Xlsx / Epub / Odt: docling with `do_ocr=false` (the text layer).
+/// - Pdf: the same, in windows of `convert_pages_per_window` pages (see
+///   [`convert_pdf_windows`]), so docling never holds a whole book. A Pdf over `max_pdf_pages`
+///   pages fails `too_many_pages` before anything is stored or enqueued. Only a Pdf gets OCR
+///   pages.
+///
 /// OCR pages by `options.ocr`: `off` none, `force` all, `auto` the low-text ones. With an `ocr`
 /// provider: one OcrPages step per contiguous run of at most 8 pages (key `p{first}-{last}`);
 /// without one: the same batches as OcrPages steps `cpu-p{first}-{last}` on docling
-/// (`do_ocr=true, force_ocr=true`, `page_range` = the batch). A PDF is converted with
-/// `page_range` 1..=max_pdf_pages+1, so a huge PDF costs docling at most one page past the limit
-/// before `too_many_pages`. The whole step holds the pod's heavy-work slot (`Ctx::heavy_slot`).
-/// A Caption step per figure (key = asset id); with captions off or no vision provider it carries
-/// `skip` = `disabled` / `no_provider` and ends `skipped`.
+/// (`do_ocr=true, force_ocr=true`, `page_range` = the batch). The whole step holds the pod's
+/// heavy-work slot (`Ctx::heavy_slot`). A Caption step per figure (key = asset id); with
+/// captions off or no vision provider it carries `skip` = `disabled` / `no_provider` and ends
+/// `skipped`.
 async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let _slot = ctx.heavy_slot().await;
     let detected: Detected =
@@ -616,27 +712,35 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             let (md, split) = match &detected {
                 Detected::Text | Detected::Markdown => (text_of(&original), false),
                 d => {
-                    let r = ctx
-                        .docling
-                        .convert(
-                            original.clone(),
-                            docling_filename(d),
-                            DoclingOpts {
-                                do_ocr: false,
-                                force_ocr: false,
-                                ocr_engine: limits.docling_ocr_engine.clone(),
-                                // One page past the limit is enough to know it is exceeded:
-                                // docling never converts the rest of a huge PDF.
-                                page_range: (*d == Detected::Pdf)
-                                    .then(|| (1, limits.max_pdf_pages.saturating_add(1))),
-                                embed_images: true,
-                            },
-                        )
-                        .await?;
-                    docling_report = json!({
-                        "status": r.status, "errors": r.errors, "missing_pages": r.missing_pages,
-                    });
-                    (r.markdown, true)
+                    let filename = docling_filename(d);
+                    let markdown = if *d == Detected::Pdf {
+                        // Windows of `convert_pages_per_window` pages, never the whole book in
+                        // one request: docling's memory grows with the pages it converts.
+                        let (md, report) =
+                            convert_pdf_windows(ctx, original.clone(), filename, limits).await?;
+                        docling_report = report;
+                        md
+                    } else {
+                        let r = ctx
+                            .docling
+                            .convert(
+                                original.clone(),
+                                filename,
+                                DoclingOpts {
+                                    do_ocr: false,
+                                    force_ocr: false,
+                                    ocr_engine: limits.docling_ocr_engine.clone(),
+                                    page_range: None,
+                                    embed_images: true,
+                                },
+                            )
+                            .await?;
+                        docling_report = json!({
+                            "status": r.status, "errors": r.errors, "missing_pages": r.missing_pages,
+                        });
+                        r.markdown
+                    };
+                    (markdown, true)
                 }
             };
             drop(original);
@@ -1164,6 +1268,12 @@ async fn ocr_with_docling(
         }
         Err(e) => return Err(e),
     };
+    // A window past the document's last page (or a blank one) converts to zero pages, which is
+    // the same outcome as `empty_conversion`: nothing overrides Convert's pages.
+    if r.page_count == 0 && r.markdown.trim().is_empty() {
+        tracing::info!(job = %step.job_id, "docling OCR produced no text");
+        return Ok((Default::default(), out));
+    }
     let raw = split_pages(&r.markdown);
     // Pages of the window, or of the whole input (an image).
     let (offset, want) = match window {

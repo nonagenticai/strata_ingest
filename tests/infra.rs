@@ -659,6 +659,34 @@ async fn docling_empty_markdown_is_terminal() {
     }
 }
 
+/// A page range that names pages the document does not have (the walk's last window when the
+/// document ends exactly on a window boundary): docling answers `document: null`. That is "no
+/// pages here", not a failed conversion — the caller stops on it.
+#[tokio::test]
+async fn docling_empty_window_is_zero_pages_not_an_error() {
+    let (url, cap) = docling_fake(
+        StatusCode::OK,
+        json!({"document": null, "status": "success", "errors": [],
+               "processing_time": 0.1, "timings": {}}),
+    )
+    .await;
+    let r = DoclingClient::new(&url)
+        .unwrap()
+        .convert(
+            Bytes::from_static(b"x"),
+            "a.pdf",
+            DoclingOpts {
+                page_range: Some((394, 425)),
+                ..DoclingOpts::default()
+            },
+        )
+        .await
+        .expect("an empty window is zero pages, not an error");
+    assert_eq!(r.page_count, 0);
+    assert!(r.markdown.is_empty());
+    assert_eq!(cap.lock().await.len(), 1);
+}
+
 /// docling-serve v1.37 leaves out the page breaks of content-less leading/trailing pages and
 /// answers an all-scanned PDF with empty markdown; the JSON's page count restores them.
 #[tokio::test]

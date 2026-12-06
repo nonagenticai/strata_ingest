@@ -501,6 +501,10 @@ fn limits_defaults_and_overrides() {
     // Rulings R24: storage_service's virus-scan ceiling (clamd StreamMaxLength).
     assert_eq!(d.max_upload_bytes, 100 * 1024 * 1024);
     assert_eq!(d.max_pdf_pages, 500, "R37");
+    assert_eq!(
+        d.convert_pages_per_window, 32,
+        "docling is never sent a book"
+    );
     assert_eq!(d.max_audio_seconds, 4 * 3600);
     assert_eq!(d.ocr_min_chars_per_page, 100);
     assert_eq!(d.figure_min_bytes, 8 * 1024);
@@ -513,6 +517,7 @@ fn limits_defaults_and_overrides() {
     let providers = TempFile::new("region = \"eu\"\n");
     let mut e = full_env(&providers);
     e.insert("STRATA_INGEST_MAX_PDF_PAGES".into(), "10".into());
+    e.insert("STRATA_INGEST_CONVERT_PAGES_PER_WINDOW".into(), "4".into());
     e.insert("STRATA_INGEST_MAX_FIGURES_PER_JOB".into(), "7".into());
     e.insert("STRATA_INGEST_MAX_OCR_INPUT_BYTES".into(), "1024".into());
     e.insert(
@@ -521,7 +526,15 @@ fn limits_defaults_and_overrides() {
     );
     let cfg = Config::from_map(&e).expect("valid");
     assert_eq!(cfg.limits.max_pdf_pages, 10);
+    assert_eq!(cfg.limits.convert_pages_per_window, 4);
     assert_eq!(cfg.limits.max_figures_per_job, 7);
+
+    // A window wider than MAX_PDF_PAGES + 1 is a configuration error, not a silent clamp.
+    e.insert("STRATA_INGEST_CONVERT_PAGES_PER_WINDOW".into(), "12".into());
+    let m = config_err(Config::from_map(&e));
+    // Safe: redact_url masks URL passwords in config_err text; this assert logs no credential.
+    assert!(m.contains("STRATA_INGEST_CONVERT_PAGES_PER_WINDOW"), "{m}");
+    e.insert("STRATA_INGEST_CONVERT_PAGES_PER_WINDOW".into(), "4".into());
     assert_eq!(cfg.limits.max_ocr_input_bytes, 1024);
     assert_eq!(cfg.limits.docling_ocr_engine, "tesseract");
 
