@@ -355,6 +355,31 @@ fn full_env(providers: &TempFile) -> HashMap<String, String> {
 }
 
 #[test]
+fn config_takes_a_vlm_docling_url_and_preset() {
+    let providers = TempFile::new("region = \"eu\"\n");
+    let mut e = full_env(&providers);
+    e.insert(
+        "STRATA_INGEST_DOCLING_VLM_URL".into(),
+        "http://docling.internal:9210".into(),
+    );
+    e.insert(
+        "STRATA_INGEST_DOCLING_VLM_PRESET".into(),
+        "granite_docling_v2_2b".into(),
+    );
+    let cfg = Config::from_map(&e).expect("valid");
+    assert_eq!(
+        cfg.docling_vlm_url.as_deref(),
+        Some("http://docling.internal:9210")
+    );
+    assert_eq!(cfg.docling_vlm_preset, "granite_docling_v2_2b");
+
+    // An empty value means "not configured", the same as absent.
+    e.insert("STRATA_INGEST_DOCLING_VLM_URL".into(), "  ".into());
+    let cfg = Config::from_map(&e).expect("valid");
+    assert!(cfg.docling_vlm_url.is_none());
+}
+
+#[test]
 fn config_defaults() {
     let providers = TempFile::new("region = \"eu\"\n");
     let mut e = full_env(&providers);
@@ -368,6 +393,9 @@ fn config_defaults() {
     assert_eq!(cfg.storage_bucket, "strata-ingest");
     assert!(cfg.storage_token.is_none());
     assert_eq!(cfg.docling_url, "http://127.0.0.1:5002");
+    // No VLM docling-serve unless it is named; its preset is inert config then.
+    assert!(cfg.docling_vlm_url.is_none());
+    assert_eq!(cfg.docling_vlm_preset, "granite_docling_v2_500m");
     assert!(cfg.database_url.contains(":5441/strata_ingest"));
     assert!(cfg.webscraper_token.is_none());
     assert_eq!(cfg.workers, 4);

@@ -839,19 +839,30 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         Some("provider")
     } else {
         // Batched like the provider path (rulings R37): each step OCRs one contiguous run of
-        // at most 8 pages through docling's `page_range`, so one step's CPU time is bounded
-        // whatever the document's length.
+        // at most 8 pages through docling's `page_range`, so one step's OCR time is bounded
+        // whatever the document's length. With a VLM docling-serve configured the batch runs on
+        // its `vlm` pipeline (granite-docling v2); the in-pod sidecar keeps the standard one.
+        let engine = if ctx.docling_vlm.is_some() {
+            "docling-vlm"
+        } else {
+            "docling-cpu"
+        };
+        let prefix = if engine == "docling-vlm" {
+            "vlm"
+        } else {
+            "cpu"
+        };
         for batch in ocr_batches(&selected, OCR_PAGES_PER_STEP) {
             next.push((
                 StepKind::OcrPages,
-                format!("cpu-{}", batch_key(&batch)),
+                format!("{prefix}-{}", batch_key(&batch)),
                 json!({
-                    "pages": batch, "engine": "docling-cpu", "mime": detected.mime(),
+                    "pages": batch, "engine": engine, "mime": detected.mime(),
                     "do_ocr": true, "force_ocr": true, "ocr_engine": limits.docling_ocr_engine,
                 }),
             ));
         }
-        Some("docling-cpu")
+        Some(engine)
     };
     let skip = if !options.captions {
         Some("disabled")
@@ -1094,6 +1105,9 @@ struct OcrStep {
 ///   without). An original over `max_ocr_input_bytes` → `ocr_input_too_large` (no page subset can
 ///   be cut from a PDF here); a requested page missing from the answer → `ocr_missing_page`.
 ///   Records provider, model, usage (pages) and cost; usage the provider did not report is null.
+/// - `engine: docling-vlm`: the optional VLM docling-serve (`STRATA_INGEST_DOCLING_VLM_URL`) with
+///   `pipeline=vlm` and its preset (granite-docling v2); same page contract and same fallback as
+///   `docling-cpu` when that server cannot be reached. Provider `docling-vlm`, model = the preset.
 /// - `engine: docling-cpu`: docling with `do_ocr=true, force_ocr=true`, split on its page
 ///   breaks; its page count must equal Convert's (`meta.pages`) or the step fails
 ///   `ocr_page_mismatch` rather than mis-assign pages. Embedded images are dropped from the OCR
@@ -1110,7 +1124,7 @@ async fn ocr_pages(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let key = original_key(step.tenant, step.job_id);
     let (pages, mut out) = match input.engine.as_str() {
         "provider" => ocr_with_provider(ctx, step, &input, &key).await?,
-        "docling-cpu" => ocr_with_docling(ctx, step, &input, &key).await?,
+        "docling-cpu" | "docling-vlm" => ocr_with_docling(ctx, step, &input, &key).await?,
         other => {
             return Err(err(
                 ErrorClass::InvalidRequest,
@@ -1129,6 +1143,11 @@ async fn ocr_pages(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     out.output = json!({
         "ocr_key": okey, "engine": input.engine, "pages": input.pages, "written": written,
     });
+    // A planned `docling-vlm` batch that ran the in-pod sidecar says so: the provider column
+    // names what actually ran.
+    if input.engine == "docling-vlm" && out.provider.as_deref() == Some("docling-cpu") {
+        out.output["fallback"] = json!("docling-cpu");
+    }
     Ok((out, vec![]))
 }
 
@@ -1240,7 +1259,7 @@ async fn ocr_with_docling(
         .get_bytes(key, ctx.cfg.limits.max_upload_bytes)
         .await
         .map_err(|e| e.step_error(key))?;
-    let opts = DoclingOpts {
+    let mut opts = DoclingOpts {
         do_ocr: true,
         force_ocr: true,
         ocr_engine: input
@@ -1250,16 +1269,56 @@ async fn ocr_with_docling(
         page_range: window,
         // Only the text is wanted: no page scans base64'd into the answer.
         embed_images: false,
+        pipeline: None,
+        vlm_preset: None,
     };
-    let out = StepOutput {
-        provider: Some("docling-cpu".into()),
+    let vlm = input
+        .engine
+        .as_str()
+        .eq("docling-vlm")
+        .then_some(ctx.docling_vlm.as_ref())
+        .flatten();
+    let mut out = StepOutput {
+        provider: Some(
+            if vlm.is_some() {
+                "docling-vlm"
+            } else {
+                "docling-cpu"
+            }
+            .into(),
+        ),
         ..StepOutput::default()
     };
-    let r = match ctx
-        .docling
-        .convert(bytes, ocr_filename(&input.mime), opts)
-        .await
-    {
+    if let Some(client) = vlm {
+        // A granule-docling v2 conversion: docling's `vlm` pipeline with its preset. The pool is
+        // already do_ocr/force_ocr by construction; the preset replaces easyocr.
+        opts.pipeline = Some("vlm");
+        opts.vlm_preset = Some(ctx.cfg.docling_vlm_preset.as_str());
+        out.model = Some(ctx.cfg.docling_vlm_preset.clone());
+    }
+    let filename = ocr_filename(&input.mime);
+    let r = match vlm {
+        Some(client) => match client.convert(bytes.clone(), filename, opts.clone()).await {
+            Ok(r) => Ok(r),
+            // The VLM host is a host service: unreachable or restarted is normal. One retry on
+            // the in-pod sidecar keeps the batch; the step records that it fell back.
+            Err(e) if e.class == ErrorClass::Retryable => {
+                tracing::warn!(
+                    job = %step.job_id, error = %e.message,
+                    "docling vlm OCR failed; falling back to the standard pipeline"
+                );
+                let mut opts = opts.clone();
+                opts.pipeline = None;
+                opts.vlm_preset = None;
+                out.provider = Some("docling-cpu".into());
+                out.model = None;
+                ctx.docling.convert(bytes, filename, opts).await
+            }
+            Err(e) => Err(e),
+        },
+        None => ctx.docling.convert(bytes, filename, opts).await,
+    };
+    let r = match r {
         Ok(r) => r,
         // OCR found no text anywhere: nothing overrides Convert's pages.
         Err(e) if e.code == "empty_conversion" => {

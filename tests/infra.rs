@@ -505,6 +505,54 @@ async fn docling_sends_required_form_fields() {
 }
 
 #[tokio::test]
+async fn docling_sends_the_vlm_pipeline_and_its_preset() {
+    let (url, cap) = docling_fake(StatusCode::OK, docling_ok("success", "one")).await;
+    let opts = DoclingOpts {
+        pipeline: Some("vlm"),
+        vlm_preset: Some("granite_docling_v2_500m"),
+        embed_images: false,
+        ..DoclingOpts::default()
+    };
+    DoclingClient::new(&url)
+        .unwrap()
+        .convert(Bytes::from_static(b"%PDF-1.7 fake"), "a.pdf", opts)
+        .await
+        .expect("convert");
+    let cap = cap.lock().await;
+    let (headers, body) = &cap[0];
+    let parts = multipart_parts(headers, body);
+    let field = |n: &str| -> Vec<String> {
+        parts
+            .iter()
+            .filter(|(name, _, _)| name == n)
+            .map(|(_, _, v)| String::from_utf8(v.clone()).unwrap())
+            .collect()
+    };
+    assert_eq!(field("pipeline"), ["vlm"]);
+    assert_eq!(field("vlm_pipeline_preset"), ["granite_docling_v2_500m"]);
+}
+
+#[tokio::test]
+async fn docling_sends_no_pipeline_by_default_and_no_preset_without_vlm() {
+    let (url, cap) = docling_fake(StatusCode::OK, docling_ok("success", "one")).await;
+    // A preset without `pipeline` would mean nothing to the server: it is not sent.
+    let opts = DoclingOpts {
+        vlm_preset: Some("granite_docling_v2_500m"),
+        ..DoclingOpts::default()
+    };
+    DoclingClient::new(&url)
+        .unwrap()
+        .convert(Bytes::from_static(b"%PDF-1.7 fake"), "a.pdf", opts)
+        .await
+        .expect("convert");
+    let cap = cap.lock().await;
+    let (headers, body) = &cap[0];
+    let parts = multipart_parts(headers, body);
+    assert!(parts.iter().all(|(n, _, _)| n != "pipeline"));
+    assert!(parts.iter().all(|(n, _, _)| n != "vlm_pipeline_preset"));
+}
+
+#[tokio::test]
 async fn docling_sends_a_page_range_and_placeholder_images_when_asked() {
     // The window 9..=10 of a longer document: docling reports pages 9 and 10 (whole-document
     // numbers, measured on v1.37) with an item on page 10 only.

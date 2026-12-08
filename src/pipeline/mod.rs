@@ -71,6 +71,9 @@ pub struct Ctx {
     /// storage_service: originals and binary artefacts; it also virus-scans every upload.
     pub storage: StorageClient,
     pub docling: DoclingClient,
+    /// The optional VLM docling-serve (`STRATA_INGEST_DOCLING_VLM_URL`): OCR batches only, sent
+    /// with `pipeline = vlm` and the configured preset. `None` = OCR stays on [`docling`].
+    pub docling_vlm: Option<DoclingClient>,
     pub webscraper: WebscraperClient,
     pub strata: StrataClient,
     /// Call outcomes of the deployment's default providers (`/health`); never a tenant's.
@@ -117,6 +120,10 @@ impl Ctx {
                 cfg.storage_token.as_ref(),
             )?,
             docling: DoclingClient::new(&cfg.docling_url)?,
+            docling_vlm: match cfg.docling_vlm_url.as_deref() {
+                Some(url) => Some(DoclingClient::new(url)?),
+                None => None,
+            },
             webscraper: WebscraperClient::new(&cfg.webscraper_url, cfg.webscraper_token.clone())?,
             strata: StrataClient::new(&cfg.strata_url, cfg.strata_token.clone())?,
             pool,
