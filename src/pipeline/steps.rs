@@ -589,6 +589,7 @@ async fn convert_pdf_windows(
                     ocr_engine: limits.docling_ocr_engine.clone(),
                     page_range: Some((first, last)),
                     embed_images: true,
+                    ..DoclingOpts::default()
                 },
             )
             .await?;
@@ -732,6 +733,7 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                                     ocr_engine: limits.docling_ocr_engine.clone(),
                                     page_range: None,
                                     embed_images: true,
+                                    ..DoclingOpts::default()
                                 },
                             )
                             .await?;
@@ -1289,11 +1291,11 @@ async fn ocr_with_docling(
         ),
         ..StepOutput::default()
     };
-    if let Some(client) = vlm {
-        // A granule-docling v2 conversion: docling's `vlm` pipeline with its preset. The pool is
+    if vlm.is_some() {
+        // A granite-docling v2 conversion: docling's `vlm` pipeline with its preset. The pool is
         // already do_ocr/force_ocr by construction; the preset replaces easyocr.
         opts.pipeline = Some("vlm");
-        opts.vlm_preset = Some(ctx.cfg.docling_vlm_preset.as_str());
+        opts.vlm_preset = Some(ctx.cfg.docling_vlm_preset.clone());
         out.model = Some(ctx.cfg.docling_vlm_preset.clone());
     }
     let filename = ocr_filename(&input.mime);

@@ -509,7 +509,7 @@ async fn docling_sends_the_vlm_pipeline_and_its_preset() {
     let (url, cap) = docling_fake(StatusCode::OK, docling_ok("success", "one")).await;
     let opts = DoclingOpts {
         pipeline: Some("vlm"),
-        vlm_preset: Some("granite_docling_v2_500m"),
+        vlm_preset: Some("granite_docling_v2_500m".into()),
         embed_images: false,
         ..DoclingOpts::default()
     };
@@ -537,7 +537,7 @@ async fn docling_sends_no_pipeline_by_default_and_no_preset_without_vlm() {
     let (url, cap) = docling_fake(StatusCode::OK, docling_ok("success", "one")).await;
     // A preset without `pipeline` would mean nothing to the server: it is not sent.
     let opts = DoclingOpts {
-        vlm_preset: Some("granite_docling_v2_500m"),
+        vlm_preset: Some("granite_docling_v2_500m".into()),
         ..DoclingOpts::default()
     };
     DoclingClient::new(&url)

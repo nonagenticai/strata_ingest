@@ -57,7 +57,7 @@ pub struct DoclingOpts {
     /// docling-serve's per-request `pipeline` (`standard` | `vlm`); `None` = the server's default.
     pub pipeline: Option<&'static str>,
     /// `vlm_pipeline_preset` (docling-serve >= 1.41), sent only with `pipeline = vlm`.
-    pub vlm_preset: Option<&'static str>,
+    pub vlm_preset: Option<String>,
 }
 
 impl Default for DoclingOpts {
@@ -286,7 +286,7 @@ impl DoclingClient {
             form = form.text("pipeline", pipeline);
             // The preset only means something to the VLM pipeline.
             if pipeline == "vlm"
-                && let Some(preset) = opts.vlm_preset
+                && let Some(preset) = opts.vlm_preset.as_deref()
             {
                 form = form.text("vlm_pipeline_preset", preset);
             }
