@@ -24,6 +24,9 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:9135";
 pub const DEFAULT_STORAGE_URL: &str = "http://127.0.0.1:8391";
 pub const DEFAULT_STORAGE_BUCKET: &str = "strata-ingest";
 pub const DEFAULT_DOCLING_URL: &str = "http://127.0.0.1:5002";
+/// `STRATA_INGEST_DOCLING_VLM_PRESET` when a VLM URL is configured: docling-serve's own default
+/// preset id for the granite-docling v2 500M model (docling-serve >= 1.41).
+pub const DEFAULT_DOCLING_VLM_PRESET: &str = "granite_docling_v2_500m";
 pub const DEFAULT_WEBSCRAPER_URL: &str = "http://127.0.0.1:9119";
 pub const DEFAULT_STRATA_URL: &str = "http://127.0.0.1:8090";
 pub const DEFAULT_WORKERS: usize = 4;
@@ -338,6 +341,12 @@ pub struct Config {
     /// (`STRATA_INGEST_STORAGE_TOKEN`); without it the in-cluster caller is the platform tenant.
     pub storage_token: Option<Secret>,
     pub docling_url: String,
+    /// Optional second docling-serve for OCR only (`STRATA_INGEST_DOCLING_VLM_URL`): a server with
+    /// the `vlm` pipeline (granite-docling v2 on an MLX host). `None` keeps every conversion on
+    /// [`docling_url`].
+    pub docling_vlm_url: Option<String>,
+    /// VLM preset id sent with each VLM conversion (`STRATA_INGEST_DOCLING_VLM_PRESET`).
+    pub docling_vlm_preset: String,
     pub webscraper_url: String,
     pub webscraper_token: Option<Secret>,
     pub strata_url: String,
@@ -415,6 +424,11 @@ impl fmt::Debug for Config {
             .field("storage_bucket", &self.storage_bucket)
             .field("storage_token", &self.storage_token)
             .field("docling_url", &redact_url(&self.docling_url))
+            .field(
+                "docling_vlm_url",
+                &self.docling_vlm_url.as_deref().map(redact_url),
+            )
+            .field("docling_vlm_preset", &self.docling_vlm_preset)
             .field("webscraper_url", &redact_url(&self.webscraper_url))
             .field("webscraper_token", &self.webscraper_token)
             .field("strata_url", &redact_url(&self.strata_url))
@@ -459,6 +473,17 @@ impl Config {
                 .to_string(),
             storage_token: get(env, "STRATA_INGEST_STORAGE_TOKEN").map(Secret::new),
             docling_url: url(env, "STRATA_INGEST_DOCLING_URL", DEFAULT_DOCLING_URL)?,
+            docling_vlm_url: match get(env, "STRATA_INGEST_DOCLING_VLM_URL") {
+                Some(raw) if !raw.trim().is_empty() => Some(url(
+                    env,
+                    "STRATA_INGEST_DOCLING_VLM_URL",
+                    DEFAULT_DOCLING_URL,
+                )?),
+                _ => None,
+            },
+            docling_vlm_preset: get(env, "STRATA_INGEST_DOCLING_VLM_PRESET")
+                .unwrap_or(DEFAULT_DOCLING_VLM_PRESET)
+                .to_string(),
             webscraper_url: url(env, "STRATA_INGEST_WEBSCRAPER_URL", DEFAULT_WEBSCRAPER_URL)?,
             webscraper_token: get(env, "STRATA_INGEST_WEBSCRAPER_TOKEN").map(Secret::new),
             strata_url: url(env, "STRATA_INGEST_STRATA_URL", DEFAULT_STRATA_URL)?,

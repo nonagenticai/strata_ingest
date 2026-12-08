@@ -54,6 +54,10 @@ pub struct DoclingOpts {
     /// Pictures embedded as data URIs (`embedded`, needed for figures) or left as placeholders
     /// (`placeholder`: the OCR path, which only wants text).
     pub embed_images: bool,
+    /// docling-serve's per-request `pipeline` (`standard` | `vlm`); `None` = the server's default.
+    pub pipeline: Option<&'static str>,
+    /// `vlm_pipeline_preset` (docling-serve >= 1.41), sent only with `pipeline = vlm`.
+    pub vlm_preset: Option<String>,
 }
 
 impl Default for DoclingOpts {
@@ -64,6 +68,8 @@ impl Default for DoclingOpts {
             ocr_engine: "easyocr".to_string(),
             page_range: None,
             embed_images: true,
+            pipeline: None,
+            vlm_preset: None,
         }
     }
 }
@@ -276,6 +282,16 @@ impl DoclingClient {
             .text("do_ocr", opts.do_ocr.to_string())
             .text("force_ocr", opts.force_ocr.to_string())
             .text("ocr_engine", opts.ocr_engine);
+        if let Some(pipeline) = opts.pipeline {
+            form = form.text("pipeline", pipeline);
+            // The preset only means something to the VLM pipeline.
+            if pipeline == "vlm"
+                && let Some(preset) = opts.vlm_preset.as_deref()
+            {
+                // reqwest's form values are `'static`: the preset is owned by the caller.
+                form = form.text("vlm_pipeline_preset", preset.to_string());
+            }
+        }
         if let Some((first, last)) = opts.page_range {
             // A pair in docling's form model: one repeated field per bound.
             form = form

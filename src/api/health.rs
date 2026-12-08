@@ -1,7 +1,9 @@
 //! `GET /health`: liveness (always 200) plus the state of every dependency and provider.
 //!
 //! Body: `{"status": "ok"|"degraded", "db", "storage", "docling", "strata"}` each
-//! `"ok"|"down"`, and `{"ocr", "vision", "transcribe"}` each `"unconfigured"` or
+//! `"ok"|"down"`, `"docling_vlm"` the same or `null` when no VLM docling-serve is configured
+//! (it never makes the report `degraded`: OCR falls back), and
+//! `{"ocr", "vision", "transcribe"}` each `"unconfigured"` or
 //! `{"last_success", "last_error_class", "last_error_at"}` from [`ProviderHealth`]: the
 //! deployment's default providers only (`unconfigured` in production), never a tenant's
 //! registration. `metering`: `{"transport": "on"|"off", "pending", "oldest_pending_age_s"}`, the
@@ -42,6 +44,10 @@ pub struct Deps {
     /// outage shows up as Retryable `storage_unavailable` on uploads).
     pub storage: Status,
     pub docling: Status,
+    /// The optional VLM docling-serve (`STRATA_INGEST_DOCLING_VLM_URL`); `None` = not configured.
+    /// A `down` one costs speed and quality (OCR falls back to [`docling`]), never the job, so it
+    /// does not make the report `degraded`.
+    pub docling_vlm: Option<Status>,
     pub strata: Status,
     /// The billing outbox backlog; `None` when it could not be read in time.
     pub metering: Option<crate::db::outbox::Backlog>,
@@ -83,10 +89,16 @@ async fn check(f: impl Future<Output = bool>) -> Status {
 }
 
 async fn probe(ctx: &Ctx) -> Deps {
-    let (db, storage, docling, strata, metering) = tokio::join!(
+    let (db, storage, docling, docling_vlm, strata, metering) = tokio::join!(
         check(async { sqlx::query("SELECT 1").execute(&ctx.pool).await.is_ok() }),
         check(ctx.storage.health(CHECK_TIMEOUT)),
         check(ctx.docling.health(CHECK_TIMEOUT)),
+        async {
+            match ctx.docling_vlm.as_ref() {
+                Some(client) => Some(check(client.health(CHECK_TIMEOUT)).await),
+                None => None,
+            }
+        },
         check(ctx.strata.health(CHECK_TIMEOUT)),
         tokio::time::timeout(CHECK_TIMEOUT, crate::db::outbox::backlog(&ctx.pool)),
     );
@@ -94,6 +106,7 @@ async fn probe(ctx: &Ctx) -> Deps {
         db,
         storage,
         docling,
+        docling_vlm,
         strata,
         metering: metering.ok().and_then(|r| r.ok()),
     }
@@ -118,6 +131,7 @@ pub async fn report(ctx: &Ctx, cache: &HealthCache) -> Value {
         "db": deps.db,
         "storage": deps.storage,
         "docling": deps.docling,
+        "docling_vlm": deps.docling_vlm,
         "strata": deps.strata,
         "metering": {
             "transport": if ctx.cfg.metering.is_some() { "on" } else { "off" },

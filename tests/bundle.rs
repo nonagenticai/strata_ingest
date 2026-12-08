@@ -401,6 +401,9 @@ fn config(db: &TestDb, storage: &FakeStorage, webscraper: &str, strata: &str) ->
         storage_bucket: STORAGE_BUCKET.to_string(),
         storage_token: None,
         docling_url: UNUSED_URL.to_string(),
+        // No VLM host in this test: OCR stays on the in-pod sidecar path.
+        docling_vlm_url: None,
+        docling_vlm_preset: "granite_docling_v2_500m".to_string(),
         webscraper_url: webscraper.to_string(),
         webscraper_token: None,
         strata_url: strata.to_string(),
