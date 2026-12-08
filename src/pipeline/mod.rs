@@ -48,7 +48,8 @@ pub const CONVERT_ARTIFACT: &str = "convert.json";
 pub const BUNDLE_ARTIFACT: &str = "bundle.md";
 
 /// Artefact of an OcrPages step: `{"<page index>": markdown}` for the pages that step OCR'd;
-/// `step_key` is the step's key (`p{first}-{last}` or `docling-cpu`).
+/// `step_key` is the step's key (`p{first}-{last}`, or `cpu-`/`vlm-` before it for the
+/// docling OCR batches).
 pub fn ocr_artifact(step_key: &str) -> String {
     format!("ocr/{step_key}.json")
 }
