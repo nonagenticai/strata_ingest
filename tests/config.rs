@@ -360,7 +360,7 @@ fn config_takes_a_vlm_docling_url_and_preset() {
     let mut e = full_env(&providers);
     e.insert(
         "STRATA_INGEST_DOCLING_VLM_URL".into(),
-        "http://docling.internal:9210".into(),
+        "http://docling.example.com:9210".into(),
     );
     e.insert(
         "STRATA_INGEST_DOCLING_VLM_PRESET".into(),
@@ -369,7 +369,7 @@ fn config_takes_a_vlm_docling_url_and_preset() {
     let cfg = Config::from_map(&e).expect("valid");
     assert_eq!(
         cfg.docling_vlm_url.as_deref(),
-        Some("http://docling.internal:9210")
+        Some("http://docling.example.com:9210")
     );
     assert_eq!(cfg.docling_vlm_preset, "granite_docling_v2_2b");
 
