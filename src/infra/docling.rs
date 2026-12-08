@@ -288,7 +288,8 @@ impl DoclingClient {
             if pipeline == "vlm"
                 && let Some(preset) = opts.vlm_preset.as_deref()
             {
-                form = form.text("vlm_pipeline_preset", preset);
+                // reqwest's form values are `'static`: the preset is owned by the caller.
+                form = form.text("vlm_pipeline_preset", preset.to_string());
             }
         }
         if let Some((first, last)) = opts.page_range {
