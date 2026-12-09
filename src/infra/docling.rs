@@ -520,7 +520,14 @@ impl DoclingClient {
                     step_err(ErrorClass::InvalidRequest, "convert_failed", SERVICE, m)
                 })?;
                 let pages = json.page_stats();
-                let page_images = json.page_images();
+                // Only surface page images when the caller asked for them: a response that
+                // carries them anyway (or a docling that ignores the flag) must not leak a
+                // large payload to callers that never wanted it.
+                let page_images = if opts.include_page_images {
+                    json.page_images()
+                } else {
+                    Vec::new()
+                };
                 Ok(DoclingResult {
                     markdown,
                     page_count,
