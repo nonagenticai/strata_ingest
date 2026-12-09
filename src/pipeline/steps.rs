@@ -1471,7 +1471,9 @@ async fn ocr_with_router(
         let mut engine = run.engine;
         let mut outcome = match engine {
             Engine::Vlm => router_vlm_run(ctx, &bytes, filename, &run.pages, expected).await,
-            Engine::Text => router_text_run(step, engines, &bytes, &input.mime, &run.pages).await,
+            Engine::Text => {
+                router_text_run(ctx, step, engines, &bytes, &input.mime, &run.pages).await
+            }
         };
         if let Err(e) = &outcome
             && e.class == ErrorClass::Retryable
@@ -1483,7 +1485,7 @@ async fn ocr_with_router(
             let retry = match other {
                 Engine::Vlm => router_vlm_run(ctx, &bytes, filename, &run.pages, expected).await,
                 Engine::Text => {
-                    router_text_run(step, engines, &bytes, &input.mime, &run.pages).await
+                    router_text_run(ctx, step, engines, &bytes, &input.mime, &run.pages).await
                 }
             };
             if let Ok(pages) = retry {
@@ -1600,6 +1602,7 @@ async fn router_vlm_run(
 /// Runs pages on the router's text engine (Mistral `/ocr`, whole original + page subset). Local
 /// GPU, so no metering event. A page the engine did not answer fails `ocr_missing_page`.
 async fn router_text_run(
+    ctx: &Ctx,
     step: &ClaimedStep,
     router: &crate::pipeline::Router,
     bytes: &bytes::Bytes,
@@ -1607,6 +1610,7 @@ async fn router_text_run(
     pages: &[u32],
 ) -> Result<std::collections::BTreeMap<u32, String>, StepError> {
     let (_permit, client) = router.text.client.acquire().await;
+    let t0 = Instant::now();
     let r = client
         .ocr_for(
             Some(step.tenant),
@@ -1617,6 +1621,15 @@ async fn router_text_run(
             },
         )
         .await?;
+    let latency = t0.elapsed();
+    // The text engine is local GPU, but it is still a provider call with a usage event
+    // (`local_gpu`, cost 0) — the same record the provider path makes.
+    record_paid(
+        ctx,
+        step,
+        meter(&router.text, Capability::Ocr, r.usage, latency),
+    )
+    .await;
     let mut got: std::collections::BTreeMap<u32, String> =
         r.pages.into_iter().map(|p| (p.index, p.markdown)).collect();
     let missing: Vec<u32> = pages
