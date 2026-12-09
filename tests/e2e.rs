@@ -1270,9 +1270,7 @@ async fn router_runs_the_engine_it_recorded_for_each_page() {
         let page: u32 = page.parse().expect("page key");
         match d["engine"].as_str().expect("engine") {
             "docling-vlm" => assert!(
-                vlm_ranges
-                    .iter()
-                    .any(|(a, b)| page >= *a - 1 && page <= *b - 1),
+                vlm_ranges.iter().any(|(a, b)| page + 1 >= *a && page < *b),
                 "page {page} claims the VLM but no VLM call covered it: {vlm_ranges:?}"
             ),
             "text" => assert!(
@@ -1392,7 +1390,7 @@ struct BenchFeatures {
     pages: Vec<BenchFeature>,
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, Clone)]
 struct BenchFeature {
     #[serde(default)]
     chars: usize,
