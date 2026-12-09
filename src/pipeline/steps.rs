@@ -1108,8 +1108,10 @@ struct OcrStep {
 ///   be cut from a PDF here); a requested page missing from the answer → `ocr_missing_page`.
 ///   Records provider, model, usage (pages) and cost; usage the provider did not report is null.
 /// - `engine: docling-vlm`: the optional VLM docling-serve (`STRATA_INGEST_DOCLING_VLM_URL`) with
-///   `pipeline=vlm` and its preset (granite-docling v2); same page contract and same fallback as
-///   `docling-cpu` when that server cannot be reached. Provider `docling-vlm`, model = the preset.
+///   `pipeline=vlm` and its preset (granite-docling v2); same page contract as `docling-cpu`. A
+///   failure is returned to the queue and retried against the VLM: the in-pod sidecar is never a
+///   fallback because easyocr there needs ~6-8 GiB and docling-serve stops a synchronized
+///   conversion after 120 s. Provider `docling-vlm`, model = the preset.
 /// - `engine: docling-cpu`: docling with `do_ocr=true, force_ocr=true`, split on its page
 ///   breaks; its page count must equal Convert's (`meta.pages`) or the step fails
 ///   `ocr_page_mismatch` rather than mis-assign pages. Embedded images are dropped from the OCR
@@ -1145,11 +1147,6 @@ async fn ocr_pages(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     out.output = json!({
         "ocr_key": okey, "engine": input.engine, "pages": input.pages, "written": written,
     });
-    // A planned `docling-vlm` batch that ran the in-pod sidecar says so: the provider column
-    // names what actually ran.
-    if input.engine == "docling-vlm" && out.provider.as_deref() == Some("docling-cpu") {
-        out.output["fallback"] = json!("docling-cpu");
-    }
     Ok((out, vec![]))
 }
 
@@ -1299,25 +1296,14 @@ async fn ocr_with_docling(
         out.model = Some(ctx.cfg.docling_vlm_preset.clone());
     }
     let filename = ocr_filename(&input.mime);
+    // A VLM failure stays the VLM's: it is never re-run on the in-pod sidecar. Measured
+    // 2026-12-09 on that image: one 3-page force-OCR easyocr conversion peaks at 5.9 GiB
+    // (7.8 GiB on a repeat) against the sidecar's 3 Gi limit, and docling-serve abandons a
+    // synchronized conversion after 120 s (an 8-page batch never finished). The fallback
+    // therefore OOM-killed the sidecar on every attempt - taking Convert for every job down
+    // with it. A retryable failure is retried against the VLM by the queue.
     let r = match vlm {
-        Some(client) => match client.convert(bytes.clone(), filename, opts.clone()).await {
-            Ok(r) => Ok(r),
-            // The VLM host is a host service: unreachable or restarted is normal. One retry on
-            // the in-pod sidecar keeps the batch; the step records that it fell back.
-            Err(e) if e.class == ErrorClass::Retryable => {
-                tracing::warn!(
-                    job = %step.job_id, error = %e.message,
-                    "docling vlm OCR failed; falling back to the standard pipeline"
-                );
-                let mut opts = opts.clone();
-                opts.pipeline = None;
-                opts.vlm_preset = None;
-                out.provider = Some("docling-cpu".into());
-                out.model = None;
-                ctx.docling.convert(bytes, filename, opts).await
-            }
-            Err(e) => Err(e),
-        },
+        Some(client) => client.convert(bytes, filename, opts).await,
         None => ctx.docling.convert(bytes, filename, opts).await,
     };
     let r = match r {

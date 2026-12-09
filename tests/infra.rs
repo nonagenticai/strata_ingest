@@ -533,6 +533,69 @@ async fn docling_sends_the_vlm_pipeline_and_its_preset() {
 }
 
 #[tokio::test]
+async fn docling_transient_failure_is_retryable() {
+    let (url, _cap) = docling_fake(
+        StatusCode::OK,
+        json!({
+            "document": null,
+            "status": "failure",
+            "errors": [{
+                "module_name": "preprocessing",
+                "error_message": "[METAL] Insufficient Memory. Attempting to allocate 2.00 GiB"
+            }],
+            "processing_time": 0.1,
+            "timings": {}
+        }),
+    )
+    .await;
+    let err = DoclingClient::new(&url)
+        .unwrap()
+        .convert(
+            Bytes::from_static(b"%PDF-1.7 fake"),
+            "a.pdf",
+            DoclingOpts::default(),
+        )
+        .await
+        .expect_err("a device failure is not a conversion");
+    assert_eq!(err.class, ErrorClass::Retryable);
+    assert_eq!(err.code, "convert_unavailable");
+    assert!(
+        err.message.contains("Insufficient Memory"),
+        "{}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn docling_document_failure_is_not_retried() {
+    let (url, _cap) = docling_fake(
+        StatusCode::OK,
+        json!({
+            "document": null,
+            "status": "failure",
+            "errors": [{
+                "module_name": "preprocessing",
+                "error_message": "PdfiumError: Failed to load the document"
+            }],
+            "processing_time": 0.1,
+            "timings": {}
+        }),
+    )
+    .await;
+    let err = DoclingClient::new(&url)
+        .unwrap()
+        .convert(
+            Bytes::from_static(b"%PDF-1.7 fake"),
+            "a.pdf",
+            DoclingOpts::default(),
+        )
+        .await
+        .expect_err("a refused document is not a conversion");
+    assert_eq!(err.class, ErrorClass::InvalidRequest);
+    assert_eq!(err.code, "convert_failed");
+}
+
+#[tokio::test]
 async fn docling_sends_no_pipeline_by_default_and_no_preset_without_vlm() {
     let (url, cap) = docling_fake(StatusCode::OK, docling_ok("success", "one")).await;
     // A preset without `pipeline` would mean nothing to the server: it is not sent.

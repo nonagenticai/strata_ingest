@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Bytes as AxumBytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::post;
@@ -214,6 +215,87 @@ async fn mock_ocr() -> (String, Arc<MockOcrState>) {
     (format!("{}/v1", spawn(app).await), state)
 }
 
+/// A granite-docling v2 VLM stand-in: answers every `/v1/convert/file` with `reply` and counts
+/// the requests, so a test proves which engine ran and how many attempts it took.
+async fn docling_vlm_mock(reply: Value) -> (String, Arc<Mutex<usize>>) {
+    let calls = Arc::new(Mutex::new(0usize));
+    let app = Router::new()
+        .route(
+            "/v1/convert/file",
+            post(
+                |State((calls, reply)): State<(Arc<Mutex<usize>>, Value)>, _body: AxumBytes| async move {
+                    *calls.lock().await += 1;
+                    axum::Json(reply)
+                },
+            ),
+        )
+        .with_state((calls.clone(), reply));
+    (spawn(app).await, calls)
+}
+
+/// A VLM conversion of the three-page `scanned.pdf` window: page-break markdown and the matching
+/// page objects, the shape docling-serve returns.
+fn vlm_pages_reply() -> Value {
+    json!({
+        "document": {
+            "filename": "document.pdf",
+            "md_content": "vlm page one\n\n<!-- page-break -->\n\nvlm page two\n\n\
+                           <!-- page-break -->\n\nvlm page three",
+            "json_content": {
+                "pages": {"1": {}, "2": {}, "3": {}},
+                "texts": [
+                    {"prov": [{"page_no": 1}]},
+                    {"prov": [{"page_no": 2}]},
+                    {"prov": [{"page_no": 3}]}
+                ]
+            }
+        },
+        "status": "success", "errors": [], "processing_time": 1.0, "timings": {}
+    })
+}
+
+/// The live-measured transient failure (P7): docling reports the device out of memory as a plain
+/// `status="failure"` body.
+fn vlm_metal_failure_reply() -> Value {
+    json!({
+        "document": null,
+        "status": "failure",
+        "errors": [{
+            "module_name": "preprocessing",
+            "error_message": "[METAL] Insufficient Memory. Attempting to allocate 2.00 GiB"
+        }],
+        "processing_time": 0.1,
+        "timings": {}
+    })
+}
+
+/// A step row's `provider`/`model` columns: what actually ran.
+async fn step_provider_model(
+    pool: &PgPool,
+    job: Uuid,
+    key: &str,
+) -> (Option<String>, Option<String>) {
+    let r = sqlx::query("SELECT provider, model FROM ingest_steps WHERE job_id = $1 AND key = $2")
+        .bind(job)
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (r.get("provider"), r.get("model"))
+}
+
+/// A step row's `error` column.
+async fn step_error(pool: &PgPool, job: Uuid, key: &str) -> Value {
+    let r = sqlx::query("SELECT error FROM ingest_steps WHERE job_id = $1 AND key = $2")
+        .bind(job)
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let error: Value = r.get("error");
+    error
+}
+
 /// A provider at `base` (`…/v1`). The fake runs emulated on arm64 Macs: generous timeout.
 fn provider(base: &str, dialect: &str) -> ProviderCfg {
     ProviderCfg {
@@ -246,6 +328,16 @@ struct Env {
 }
 
 async fn env(p: Providers, ocr_override: Option<&str>) -> Env {
+    env_with_vlm(p, ocr_override, None, None).await
+}
+
+/// [`env`], with the optional VLM docling-serve engine and a step-attempt cap.
+async fn env_with_vlm(
+    p: Providers,
+    ocr_override: Option<&str>,
+    docling_vlm_url: Option<&str>,
+    max_attempts: Option<i32>,
+) -> Env {
     let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
     let (strata, received) = strata_mock().await;
     let fake = if p.ocr || p.vision || p.transcribe {
@@ -253,6 +345,10 @@ async fn env(p: Providers, ocr_override: Option<&str>) -> Env {
     } else {
         String::new()
     };
+    let mut limits = Limits::default();
+    if let Some(n) = max_attempts {
+        limits.max_attempts = n;
+    }
     let cfg = Config {
         database_url: db.url.clone(),
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -261,8 +357,8 @@ async fn env(p: Providers, ocr_override: Option<&str>) -> Env {
         storage_bucket: STORAGE_BUCKET.to_string(),
         storage_token: None,
         docling_url: docling_url().await,
-        // No VLM host in this test: OCR stays on the in-pod sidecar path.
-        docling_vlm_url: None,
+        // No VLM host unless a test supplies one: OCR stays on the in-pod sidecar path.
+        docling_vlm_url: docling_vlm_url.map(str::to_string),
         docling_vlm_preset: "granite_docling_v2_500m".to_string(),
         webscraper_url: UNUSED_URL.to_string(),
         webscraper_token: None,
@@ -273,7 +369,7 @@ async fn env(p: Providers, ocr_override: Option<&str>) -> Env {
         licence: None,
         workers: 2,
         // The production defaults: this suite is where they are checked (plan Task 11 Step 5).
-        limits: Limits::default(),
+        limits,
         providers: ProvidersFile {
             region: Region::Eu,
             // `dev`: the sections below are operator-set defaults for every tenant, which
@@ -660,6 +756,61 @@ async fn corpus_alternating_pdf_places_ocr_on_the_right_pages() {
     assert!(!pages[1].contains("fake-ocr"), "{text}");
     let gone = missing(&pages[1], x.page(2));
     assert!(gone.is_empty(), "page 2: missing {gone:?}\n{text}");
+}
+
+#[tokio::test]
+async fn corpus_scanned_pdf_uses_the_vlm_engine_when_configured() {
+    let _lane = DOCLING_LANE.lock().await;
+    let (vlm, calls) = docling_vlm_mock(vlm_pages_reply()).await;
+    let e = env_with_vlm(Providers::default(), None, Some(&vlm), None).await;
+    let job = upload(&e.ctx, "scanned.pdf", options("auto", false)).await;
+    let statuses = run_jobs(&e.ctx, &[job], default_runner()).await;
+    assert_eq!(statuses[0].0, "completed", "{:?}", statuses[0].1);
+
+    let steps = steps_of(&e.db.pool, job).await;
+    assert_eq!(ocr_steps(&steps), ["vlm-p0-2"], "{steps:?}");
+    let (provider, model) = step_provider_model(&e.db.pool, job, "vlm-p0-2").await;
+    assert_eq!(provider.as_deref(), Some("docling-vlm"));
+    assert_eq!(model.as_deref(), Some("granite_docling_v2_500m"));
+    assert_eq!(*calls.lock().await, 1, "one VLM conversion for the batch");
+
+    let text = delivered(&e, "scanned.pdf").await;
+    assert!(text.contains("vlm page one"), "{text}");
+}
+
+#[tokio::test]
+async fn corpus_scanned_pdf_vlm_failure_does_not_fall_back_to_the_sidecar() {
+    let _lane = DOCLING_LANE.lock().await;
+    let (vlm, calls) = docling_vlm_mock(vlm_metal_failure_reply()).await;
+    // One attempt: the job must fail on the VLM's answer, not be re-run on the in-pod sidecar.
+    let e = env_with_vlm(Providers::default(), None, Some(&vlm), Some(1)).await;
+    let job = upload(&e.ctx, "scanned.pdf", options("auto", false)).await;
+    let statuses = run_jobs(&e.ctx, &[job], default_runner()).await;
+    assert_eq!(statuses[0].0, "failed", "{:?}", statuses[0].1);
+
+    let steps = steps_of(&e.db.pool, job).await;
+    assert_eq!(
+        ocr_steps(&steps),
+        ["vlm-p0-2"],
+        "the batch stays on the VLM: {steps:?}"
+    );
+    let step = steps
+        .iter()
+        .find(|s| s.1 == "vlm-p0-2")
+        .expect("the OCR step");
+    assert_eq!(step.2, "failed");
+    assert_eq!(*calls.lock().await, 1, "exactly one VLM attempt");
+
+    let err = step_error(&e.db.pool, job, "vlm-p0-2").await;
+    assert_eq!(err["class"], "retryable", "{err}");
+    assert_eq!(err["code"], "convert_unavailable", "{err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Insufficient Memory"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

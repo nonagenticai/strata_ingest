@@ -402,16 +402,31 @@ impl DoclingClient {
                     missing_pages,
                 })
             }
-            "failure" | "skipped" => Err(step_err(
-                ErrorClass::InvalidRequest,
-                "convert_failed",
-                SERVICE,
-                format!(
-                    "docling status {}: {}",
-                    parsed.status,
-                    snippet(&errors.join("; "))
-                ),
-            )),
+            // A pipeline failure is normally the document (the same bytes fail again), but the
+            // vlm pipeline also reports a whole-request failure when its device runs out of
+            // memory - a condition that clears on a retry. `skipped` is always deliberate.
+            "failure" | "skipped" => {
+                let transient = parsed.status == "failure" && failure_is_transient(&errors);
+                let class = if transient {
+                    ErrorClass::Retryable
+                } else {
+                    ErrorClass::InvalidRequest
+                };
+                Err(step_err(
+                    class,
+                    if transient {
+                        "convert_unavailable"
+                    } else {
+                        "convert_failed"
+                    },
+                    SERVICE,
+                    format!(
+                        "docling status {}: {}",
+                        parsed.status,
+                        snippet(&errors.join("; "))
+                    ),
+                ))
+            }
             // `pending` / `started` (or anything new) from the synchronous endpoint: not a result.
             other => Err(retryable(format!("docling returned status {other:?}"))),
         }
@@ -474,6 +489,29 @@ fn too_large(max: u64) -> StepError {
         SERVICE,
         format!("docling's answer exceeds {max} bytes (embedded images of a large document)"),
     )
+}
+
+/// Whether a docling `status="failure"` body names a condition that clears on a retry. docling
+/// has no typed failure reason, so this is the one place prose is classified: the vlm pipeline
+/// reports a device/memory failure as an ordinary conversion failure (measured 2026-12-08:
+/// `[METAL] Insufficient Memory` on a request that succeeded on the next attempt). Everything
+/// not named here stays `InvalidRequest` - a document docling refuses fails the same way again.
+fn failure_is_transient(errors: &[String]) -> bool {
+    const MARKERS: &[&str] = &[
+        "insufficient memory",
+        "out of memory",
+        "oom",
+        "cannot allocate",
+        "metal",
+        "cuda",
+        "mps",
+        "deadline",
+        "timed out",
+    ];
+    errors.iter().any(|e| {
+        let e = e.to_ascii_lowercase();
+        MARKERS.iter().any(|m| e.contains(m))
+    })
 }
 
 /// `{component_type, module_name, error_message}` → `module_name: error_message`.
@@ -618,5 +656,22 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(j.item_pages(), [2, 4]);
+    }
+
+    #[test]
+    fn transient_failure_markers_are_recognised() {
+        let s = |e: &str| vec![e.to_string()];
+        assert!(failure_is_transient(&s(
+            "preprocessing: [METAL] Insufficient Memory. Attempting to allocate 2.00 GiB"
+        )));
+        assert!(failure_is_transient(&s(
+            "torch.OutOfMemoryError: CUDA out of memory"
+        )));
+        assert!(failure_is_transient(&s("conversion timed out")));
+        // A document docling refuses: the same bytes fail the same way on a retry.
+        assert!(!failure_is_transient(&s(
+            "preprocessing: PdfiumError: Failed to load the document"
+        )));
+        assert!(!failure_is_transient(&[]));
     }
 }
