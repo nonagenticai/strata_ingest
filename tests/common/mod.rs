@@ -11,7 +11,7 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 
 const IMAGE: &str = "postgres";
-const TAG: &str = "18-alpine";
+const TAG: &str = "19";
 
 /// A fresh database with migrations applied, on the Postgres server shared by every test of this
 /// binary. The queue claims across all jobs, so tests must not share a database: each `start`

@@ -1438,3 +1438,114 @@ async fn strata_store_kind_upstream_failure_is_an_error() {
         .unwrap_err();
     assert_eq!(e.code(), "upstream_unavailable");
 }
+
+#[tokio::test]
+async fn docling_reports_page_stats_from_json() {
+    // Two pages: sizes on both; page 1 has two body texts and one table, page 2 one picture and
+    // one furniture text (which must not count).
+    let reply = json!({
+        "document": {
+            "filename": "a.pdf",
+            "md_content": "one\n\n<!-- page-break -->\n\ntwo",
+            "json_content": {
+                "pages": {
+                    "1": {"page_no": 1, "size": {"width": 612.0, "height": 792.0}},
+                    "2": {"page_no": 2, "size": {"width": 595.0, "height": 842.0}}
+                },
+                "texts": [
+                    {"prov": [{"page_no": 1}]},
+                    {"prov": [{"page_no": 1}]},
+                    {"prov": [{"page_no": 2}], "content_layer": "furniture"}
+                ],
+                "tables": [{"prov": [{"page_no": 1}]}],
+                "pictures": [{"prov": [{"page_no": 2}]}]
+            }
+        },
+        "status": "success",
+        "errors": []
+    });
+    let (url, _cap) = docling_fake(StatusCode::OK, reply).await;
+    let r = DoclingClient::new(&url)
+        .unwrap()
+        .convert(
+            Bytes::from_static(b"%PDF-1.7 fake"),
+            "a.pdf",
+            DoclingOpts::default(),
+        )
+        .await
+        .expect("convert");
+    assert_eq!(
+        r.pages,
+        vec![
+            (
+                0,
+                strata_ingest::infra::docling::PageStat {
+                    texts: 2,
+                    tables: 1,
+                    pictures: 0,
+                    width: Some(612.0),
+                    height: Some(792.0),
+                }
+            ),
+            (
+                1,
+                strata_ingest::infra::docling::PageStat {
+                    texts: 0,
+                    tables: 0,
+                    pictures: 1,
+                    width: Some(595.0),
+                    height: Some(842.0),
+                }
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn docling_asks_for_page_images_only_when_asked_and_returns_them() {
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3, 4]);
+    let reply = json!({
+        "document": {
+            "filename": "a.pdf",
+            "md_content": "one",
+            "json_content": {
+                "pages": {"1": {"page_no": 1, "image": {"uri": format!("data:image/png;base64,{png}"),
+                                                       "mimetype": "image/png"}}},
+                "texts": [{"prov": [{"page_no": 1}]}]
+            }
+        },
+        "status": "success",
+        "errors": []
+    });
+    let (url, cap) = docling_fake(StatusCode::OK, reply).await;
+    let client = DoclingClient::new(&url).unwrap();
+    // Not asked: no field, no image.
+    let r = client
+        .convert(
+            Bytes::from_static(b"%PDF-1.7 fake"),
+            "a.pdf",
+            DoclingOpts::default(),
+        )
+        .await
+        .expect("convert");
+    assert!(r.page_images.is_empty());
+    {
+        let cap = cap.lock().await;
+        let parts = multipart_parts(&cap[0].0, &cap[0].1);
+        assert!(!parts.iter().any(|(n, _, _)| n == "include_page_images"));
+    }
+    // Asked: the field is sent and the data URI decodes.
+    let (bytes, mime) = client
+        .page_image(Bytes::from_static(b"%PDF-1.7 fake"), "a.pdf", 1)
+        .await
+        .expect("page image");
+    assert_eq!((bytes, mime.as_str()), (vec![1u8, 2, 3, 4], "image/png"));
+    let cap = cap.lock().await;
+    let parts = multipart_parts(&cap[1].0, &cap[1].1);
+    assert!(
+        parts
+            .iter()
+            .any(|(n, _, v)| n == "include_page_images" && v == b"true")
+    );
+}

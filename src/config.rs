@@ -347,6 +347,9 @@ pub struct Config {
     pub docling_vlm_url: Option<String>,
     /// VLM preset id sent with each VLM conversion (`STRATA_INGEST_DOCLING_VLM_PRESET`).
     pub docling_vlm_preset: String,
+    /// The optional OCR engine router (`STRATA_INGEST_ROUTER_TEXT_*`): per-page engine choice
+    /// inside the OcrPages step. `None` keeps the fixed-engine behaviour.
+    pub router: Option<RouterCfg>,
     pub webscraper_url: String,
     pub webscraper_token: Option<Secret>,
     pub strata_url: String,
@@ -414,6 +417,159 @@ impl LicenceCfg {
     }
 }
 
+/// The OCR engine router's tie-breaker (`STRATA_INGEST_OCR_ROUTER_TIEBREAK`): `off`. `vision`
+/// exists for a rule table with an ambiguous band; the measured table has none, so it is a
+/// startup error rather than a call that cannot change the decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TieBreak {
+    #[default]
+    Off,
+    Vision,
+}
+
+impl TieBreak {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TieBreak::Off => "off",
+            TieBreak::Vision => "vision",
+        }
+    }
+}
+
+/// The deployment's OCR engine router (`STRATA_INGEST_ROUTER_TEXT_*`, `_VISION_*`,
+/// `STRATA_INGEST_OCR_ROUTER_TIEBREAK`): two operator-configured engines the OcrPages step picks
+/// between per page. Never a tenant registration — one of those wins outright.
+#[derive(Clone)]
+pub struct RouterCfg {
+    /// The text engine (Mistral `/ocr` contract): dialect `mistral`, a model id, one key.
+    pub text: ProviderCfg,
+    /// The optional vision engine for the tie-breaker; `None` unless configured.
+    pub vision: Option<ProviderCfg>,
+    pub tiebreak: TieBreak,
+}
+
+impl fmt::Debug for RouterCfg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouterCfg")
+            .field("text_url", &redact_url(&self.text.base_url))
+            .field("text_model", &self.text.model)
+            .field(
+                "vision_url",
+                &self.vision.as_ref().map(|v| redact_url(&v.base_url)),
+            )
+            .field(
+                "vision_model",
+                &self.vision.as_ref().map(|v| v.model.as_str()),
+            )
+            .field("tiebreak", &self.tiebreak)
+            .finish()
+    }
+}
+
+impl RouterCfg {
+    /// `None` when `STRATA_INGEST_ROUTER_TEXT_URL` is unset or empty (the router is off and the
+    /// pipeline keeps its fixed-engine behaviour). Validation is startup-fatal, never a silent
+    /// half-configuration.
+    pub fn from_map(env: &HashMap<String, String>) -> Result<Option<Self>> {
+        const URL_KEY: &str = "STRATA_INGEST_ROUTER_TEXT_URL";
+        if get(env, URL_KEY).is_none() {
+            if get(env, "STRATA_INGEST_OCR_ROUTER_TIEBREAK").is_some_and(|t| t != "off") {
+                return Err(config_err(format!(
+                    "STRATA_INGEST_OCR_ROUTER_TIEBREAK needs {URL_KEY} to be set"
+                )));
+            }
+            if get(env, "STRATA_INGEST_ROUTER_VISION_URL").is_some() {
+                return Err(config_err(format!(
+                    "STRATA_INGEST_ROUTER_VISION_URL needs {URL_KEY} to be set"
+                )));
+            }
+            return Ok(None);
+        }
+        let text = engine(
+            env,
+            "STRATA_INGEST_ROUTER_TEXT",
+            "mistral",
+            DEFAULT_ROUTER_TEXT_TIMEOUT_MS,
+            DEFAULT_ROUTER_CONCURRENCY,
+        )?;
+        let vision = match get(env, "STRATA_INGEST_ROUTER_VISION_URL") {
+            Some(_) => Some(engine(
+                env,
+                "STRATA_INGEST_ROUTER_VISION",
+                "openai",
+                DEFAULT_PROVIDER_TIMEOUT_MS,
+                DEFAULT_ROUTER_CONCURRENCY,
+            )?),
+            None => None,
+        };
+        let tiebreak = match get(env, "STRATA_INGEST_OCR_ROUTER_TIEBREAK").unwrap_or("off") {
+            "off" => TieBreak::Off,
+            "vision" => TieBreak::Vision,
+            other => {
+                return Err(config_err(format!(
+                    "STRATA_INGEST_OCR_ROUTER_TIEBREAK={other:?} must be \"off\" or \"vision\""
+                )));
+            }
+        };
+        if tiebreak == TieBreak::Vision {
+            // The measured table (docs/ocr-engine-routing.md) has no ambiguous band: the VLM
+            // wins every page class, so a tie-breaker has nothing to decide. Refuse the mode
+            // rather than run a call whose answer cannot change the outcome.
+            return Err(config_err(
+                "STRATA_INGEST_OCR_ROUTER_TIEBREAK=vision is not available: the measured rule \
+                 table has no ambiguous band (see docs/ocr-engine-routing.md)"
+                    .to_string(),
+            ));
+        }
+        Ok(Some(RouterCfg {
+            text,
+            vision,
+            tiebreak,
+        }))
+    }
+}
+
+/// `STRATA_INGEST_ROUTER_CONCURRENCY`: one call in flight per engine by default (each engine is a
+/// single Mac GPU). Both engines are local-GPU, so no call is metered.
+pub const DEFAULT_ROUTER_CONCURRENCY: usize = 1;
+/// `STRATA_INGEST_ROUTER_TEXT_TIMEOUT_MS`: a 3-page PDF took ~60 s on the deployed text host, so
+/// the provider default (60 s) is too tight.
+pub const DEFAULT_ROUTER_TEXT_TIMEOUT_MS: u64 = 300_000;
+
+/// One router engine from `<PREFIX>_URL` / `_API_KEY` / `_MODEL` / `_TIMEOUT_MS` / `_CONCURRENCY`.
+fn engine(
+    env: &HashMap<String, String>,
+    prefix: &str,
+    dialect: &str,
+    default_timeout_ms: u64,
+    default_concurrency: usize,
+) -> Result<ProviderCfg> {
+    let url_key = format!("{prefix}_URL");
+    let base_url = url(env, &url_key, "")?;
+    let key = format!("{prefix}_API_KEY");
+    let model_key = format!("{prefix}_MODEL");
+    let model = get(env, &model_key)
+        .ok_or_else(|| config_err(format!("{model_key} is required")))?
+        .to_string();
+    let timeout_ms = parse(env, &format!("{prefix}_TIMEOUT_MS"), default_timeout_ms)?;
+    let concurrency = parse(env, &format!("{prefix}_CONCURRENCY"), default_concurrency)?;
+    if concurrency == 0 {
+        return Err(config_err(format!("{prefix}_CONCURRENCY must be >= 1")));
+    }
+    Ok(ProviderCfg {
+        base_url,
+        dialect: dialect.to_string(),
+        model,
+        api_key: required_secret(env, &key)?,
+        regions: vec![Region::Eu],
+        zdr: true,
+        timeout_ms,
+        concurrency,
+        rpm: None,
+        price_micros_per_unit: None,
+    })
+}
+
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
@@ -429,6 +585,7 @@ impl fmt::Debug for Config {
                 &self.docling_vlm_url.as_deref().map(redact_url),
             )
             .field("docling_vlm_preset", &self.docling_vlm_preset)
+            .field("router", &self.router)
             .field("webscraper_url", &redact_url(&self.webscraper_url))
             .field("webscraper_token", &self.webscraper_token)
             .field("strata_url", &redact_url(&self.strata_url))
@@ -484,6 +641,7 @@ impl Config {
             docling_vlm_preset: get(env, "STRATA_INGEST_DOCLING_VLM_PRESET")
                 .unwrap_or(DEFAULT_DOCLING_VLM_PRESET)
                 .to_string(),
+            router: RouterCfg::from_map(env)?,
             webscraper_url: url(env, "STRATA_INGEST_WEBSCRAPER_URL", DEFAULT_WEBSCRAPER_URL)?,
             webscraper_token: get(env, "STRATA_INGEST_WEBSCRAPER_TOKEN").map(Secret::new),
             strata_url: url(env, "STRATA_INGEST_STRATA_URL", DEFAULT_STRATA_URL)?,
@@ -503,6 +661,13 @@ impl Config {
         };
         if cfg.workers == 0 {
             return Err(config_err("STRATA_INGEST_WORKERS must be >= 1".to_string()));
+        }
+        if cfg.router.is_some() && cfg.docling_vlm_url.is_none() {
+            return Err(config_err(
+                "the OCR engine router needs STRATA_INGEST_DOCLING_VLM_URL: it routes between \
+                 that VLM engine and STRATA_INGEST_ROUTER_TEXT_URL"
+                    .to_string(),
+            ));
         }
         Ok(cfg)
     }

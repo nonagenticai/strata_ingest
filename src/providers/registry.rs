@@ -422,6 +422,27 @@ fn default_lane<T: Kind>(
     .transpose()
 }
 
+/// An operator-set lane that is not a tenant default — the OCR router's text and vision engines.
+/// Built exactly like a `providers.toml` default (unguarded, [`Source::Default`] funding) but held
+/// outside [`Providers`], so it never appears in `/health`'s provider block nor in tenant
+/// resolution.
+pub fn operator_lane<T: Kind>(
+    cfg: &ProviderCfg,
+    health: Arc<ProviderHealth>,
+) -> Result<Arc<Resolved<T>>> {
+    let client = T::build(cfg, health, false)?;
+    let (funding, billing_provider) = default_billing(&cfg.base_url, &cfg.dialect);
+    Ok(Arc::new(Resolved {
+        client: Limited::new(client, cfg.concurrency, cfg.rpm),
+        dialect: cfg.dialect.clone(),
+        model: cfg.model.clone(),
+        price_micros_per_unit: cfg.price_micros_per_unit,
+        source: Source::Default,
+        funding,
+        billing_provider,
+    }))
+}
+
 /// A stored row as a client config (the key opened).
 fn cfg_of(row: &ProviderRow, api_key: Secret) -> ProviderCfg {
     ProviderCfg {

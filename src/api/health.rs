@@ -146,5 +146,15 @@ pub async fn report(ctx: &Ctx, cache: &HealthCache) -> Value {
             json!("unconfigured")
         };
     }
+    // The OCR engine router is deployment config, not a tenant default: report what was built.
+    // No URL and no key — only what a reader needs to know the router is on and which tie-break.
+    body["router"] = match ctx.cfg.router.as_ref() {
+        Some(r) => json!({
+            "text_model": r.text.model.as_str(),
+            "vision": r.vision.is_some(),
+            "tiebreak": r.tiebreak.as_str(),
+        }),
+        None => Value::Null,
+    };
     body
 }
