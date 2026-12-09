@@ -1208,6 +1208,9 @@ use strata_ingest::pipeline::figures::extract_figures;
 use strata_ingest::pipeline::triage::{low_text_pages, split_pages};
 
 type Captured = Arc<tokio::sync::Mutex<Vec<(HeaderMap, Vec<u8>)>>>;
+/// The fake-docling state of the damaged-window tests: the document's pages and the window that
+/// misbehaves.
+type Damaged = Arc<(Vec<String>, (usize, usize))>;
 
 /// A docling-serve stand-in answering every convert with `md`; captures each request.
 async fn docling_fake(md: String) -> (String, Captured) {
@@ -2460,61 +2463,62 @@ async fn docling_windowed_partial(
     partial: (usize, usize),
 ) -> (String, Captured) {
     let captured: Captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let app = Router::new()
-        .route(
-            "/v1/convert/file",
-            post(
-                |State((cap, st)): State<(Captured, Arc<(Vec<String>, (usize, usize))>)>,
-                 headers: HeaderMap,
-                 body: Bytes| async move {
-                    let req = (headers, body.to_vec());
-                    cap.lock().await.push(req.clone());
-                    let (pages, partial) = &*st;
-                    let range = form_field(&req, "page_range");
-                    let (first, last) = match range.as_slice() {
-                        [a, b] => (
-                            a.parse::<usize>().expect("page_range first"),
-                            b.parse::<usize>().expect("page_range last"),
-                        ),
-                        _ => (1, pages.len().max(1)),
-                    };
-                    let mut window: Vec<usize> =
-                        (first..=last).filter(|p| *p <= pages.len()).collect();
-                    let mut status = "success";
-                    let mut errors = Vec::new();
-                    if (first, last) == *partial {
-                        // The first page of the window fails; the rest is converted.
-                        if !window.is_empty() {
-                            window.remove(0);
+    let app =
+        Router::new()
+            .route(
+                "/v1/convert/file",
+                post(
+                    |State((cap, st)): State<(Captured, Damaged)>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let req = (headers, body.to_vec());
+                        cap.lock().await.push(req.clone());
+                        let (pages, partial) = &*st;
+                        let range = form_field(&req, "page_range");
+                        let (first, last) = match range.as_slice() {
+                            [a, b] => (
+                                a.parse::<usize>().expect("page_range first"),
+                                b.parse::<usize>().expect("page_range last"),
+                            ),
+                            _ => (1, pages.len().max(1)),
+                        };
+                        let mut window: Vec<usize> =
+                            (first..=last).filter(|p| *p <= pages.len()).collect();
+                        let mut status = "success";
+                        let mut errors = Vec::new();
+                        if (first, last) == *partial {
+                            // The first page of the window fails; the rest is converted.
+                            if !window.is_empty() {
+                                window.remove(0);
+                            }
+                            status = "partial_success";
+                            errors = vec![json!({"error_message": "PdfiumError: page failed"})];
                         }
-                        status = "partial_success";
-                        errors = vec![json!({"error_message": "PdfiumError: page failed"})];
-                    }
-                    if window.is_empty() {
-                        return axum::Json(json!({
-                            "document": null, "status": "success", "errors": [],
+                        if window.is_empty() {
+                            return axum::Json(json!({
+                                "document": null, "status": "success", "errors": [],
+                                "processing_time": 0.1, "timings": {}
+                            }));
+                        }
+                        let md = window
+                            .iter()
+                            .map(|p| pages[p - 1].clone())
+                            .collect::<Vec<_>>()
+                            .join(&format!("\n\n{PAGE_BREAK}\n\n"));
+                        let keys: serde_json::Map<String, Value> = window
+                            .iter()
+                            .map(|p| (p.to_string(), json!({"width": 612, "height": 792})))
+                            .collect();
+                        axum::Json(json!({
+                            "document": {"filename": "document.pdf", "md_content": md,
+                                         "json_content": {"pages": keys}},
+                            "status": status, "errors": errors,
                             "processing_time": 0.1, "timings": {}
-                        }));
-                    }
-                    let md = window
-                        .iter()
-                        .map(|p| pages[p - 1].clone())
-                        .collect::<Vec<_>>()
-                        .join(&format!("\n\n{PAGE_BREAK}\n\n"));
-                    let keys: serde_json::Map<String, Value> = window
-                        .iter()
-                        .map(|p| (p.to_string(), json!({"width": 612, "height": 792})))
-                        .collect();
-                    axum::Json(json!({
-                        "document": {"filename": "document.pdf", "md_content": md,
-                                     "json_content": {"pages": keys}},
-                        "status": status, "errors": errors,
-                        "processing_time": 0.1, "timings": {}
-                    }))
-                },
-            ),
-        )
-        .with_state((captured.clone(), Arc::new((pages, partial))));
+                        }))
+                    },
+                ),
+            )
+            .with_state((captured.clone(), Arc::new((pages, partial))));
     (spawn(app).await, captured)
 }
 
@@ -2571,57 +2575,59 @@ async fn convert_keeps_walking_after_a_partial_window() {
 /// `partial_success`, the shape the client turns into zero pages.
 async fn docling_window_fail_all(pages: Vec<String>, window: (usize, usize)) -> (String, Captured) {
     let captured: Captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let app = Router::new()
-        .route(
-            "/v1/convert/file",
-            post(
-                |State((cap, st)): State<(Captured, Arc<(Vec<String>, (usize, usize))>)>,
-                 headers: HeaderMap,
-                 body: Bytes| async move {
-                    let req = (headers, body.to_vec());
-                    cap.lock().await.push(req.clone());
-                    let (pages, bad) = &*st;
-                    let range = form_field(&req, "page_range");
-                    let (first, last) = match range.as_slice() {
-                        [a, b] => (
-                            a.parse::<usize>().expect("page_range first"),
-                            b.parse::<usize>().expect("page_range last"),
-                        ),
-                        _ => (1, pages.len().max(1)),
-                    };
-                    if (first, last) == *bad {
-                        return axum::Json(json!({
-                            "document": null, "status": "partial_success",
-                            "errors": [{"error_message": "PdfiumError: every page failed"}],
+    let app =
+        Router::new()
+            .route(
+                "/v1/convert/file",
+                post(
+                    |State((cap, st)): State<(Captured, Damaged)>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let req = (headers, body.to_vec());
+                        cap.lock().await.push(req.clone());
+                        let (pages, bad) = &*st;
+                        let range = form_field(&req, "page_range");
+                        let (first, last) = match range.as_slice() {
+                            [a, b] => (
+                                a.parse::<usize>().expect("page_range first"),
+                                b.parse::<usize>().expect("page_range last"),
+                            ),
+                            _ => (1, pages.len().max(1)),
+                        };
+                        if (first, last) == *bad {
+                            return axum::Json(json!({
+                                "document": null, "status": "partial_success",
+                                "errors": [{"error_message": "PdfiumError: every page failed"}],
+                                "processing_time": 0.1, "timings": {}
+                            }));
+                        }
+                        let window: Vec<usize> =
+                            (first..=last).filter(|p| *p <= pages.len()).collect();
+                        if window.is_empty() {
+                            return axum::Json(json!({
+                                "document": null, "status": "success", "errors": [],
+                                "processing_time": 0.1, "timings": {}
+                            }));
+                        }
+                        let md = window
+                            .iter()
+                            .map(|p| pages[p - 1].clone())
+                            .collect::<Vec<_>>()
+                            .join(&format!("\n\n{PAGE_BREAK}\n\n"));
+                        let keys: serde_json::Map<String, Value> = window
+                            .iter()
+                            .map(|p| (p.to_string(), json!({"width": 612, "height": 792})))
+                            .collect();
+                        axum::Json(json!({
+                            "document": {"filename": "document.pdf", "md_content": md,
+                                         "json_content": {"pages": keys}},
+                            "status": "success", "errors": [],
                             "processing_time": 0.1, "timings": {}
-                        }));
-                    }
-                    let window: Vec<usize> = (first..=last).filter(|p| *p <= pages.len()).collect();
-                    if window.is_empty() {
-                        return axum::Json(json!({
-                            "document": null, "status": "success", "errors": [],
-                            "processing_time": 0.1, "timings": {}
-                        }));
-                    }
-                    let md = window
-                        .iter()
-                        .map(|p| pages[p - 1].clone())
-                        .collect::<Vec<_>>()
-                        .join(&format!("\n\n{PAGE_BREAK}\n\n"));
-                    let keys: serde_json::Map<String, Value> = window
-                        .iter()
-                        .map(|p| (p.to_string(), json!({"width": 612, "height": 792})))
-                        .collect();
-                    axum::Json(json!({
-                        "document": {"filename": "document.pdf", "md_content": md,
-                                     "json_content": {"pages": keys}},
-                        "status": "success", "errors": [],
-                        "processing_time": 0.1, "timings": {}
-                    }))
-                },
-            ),
-        )
-        .with_state((captured.clone(), Arc::new((pages, window))));
+                        }))
+                    },
+                ),
+            )
+            .with_state((captured.clone(), Arc::new((pages, window))));
     (spawn(app).await, captured)
 }
 
