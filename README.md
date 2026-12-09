@@ -4,7 +4,8 @@ Turns uploaded files and URLs into markdown bundles and delivers them to strata 
 Postgres DB; a worker pool runs persisted steps acquire → scan → detect → convert → enrich → bundle → deliver. CPU-only: conversion uses the docling-serve CPU sidecar and ffmpeg. OCR, image
 captions and transcription are optional HTTP providers — each tenant's own registration
 (`PUT /api/tenant/providers`), else, in a dev deployment, the `providers.toml` default. With none for a job's
-tenant, documents still ingest (scanned pages fall back to docling CPU OCR, captions are skipped, audio/video fails
+tenant, documents still ingest (scanned/low-text pages are OCR'd by the deployment's own engines — the optional
+granite-docling VLM host, or the per-page router when configured — captions are skipped, audio/video fails
 `unsupported_no_provider`); a step that needs a provider its tenant no longer has fails `provider_not_configured`.
 
 ## API (port 9135)
@@ -333,6 +334,11 @@ print redacted config, non-zero on error), `migrate` (needs only `STRATA_INGEST_
 | `PROVIDER_KEY` | none | secret: base64 of 32 bytes sealing tenant provider keys; needed for `PUT /api/tenant/providers` |
 | `STORAGE_URL` / `STORAGE_BUCKET` / `STORAGE_TOKEN` | `http://127.0.0.1:8391` / `strata-ingest` / none | |
 | `DOCLING_URL` | `http://127.0.0.1:5002` | |
+| `DOCLING_VLM_URL` / `DOCLING_VLM_PRESET` | none / `granite_docling_v2_500m` | optional second docling-serve for OCR only (`pipeline = vlm`); unset keeps OCR on `DOCLING_URL` |
+| `ROUTER_TEXT_URL` / `ROUTER_TEXT_API_KEY` / `ROUTER_TEXT_MODEL` | none (router off) / — / — | per-page OCR engine router: the text engine (Mistral `/ocr` contract); requires `DOCLING_VLM_URL` (the VLM engine) |
+| `ROUTER_TEXT_TIMEOUT_MS` / `ROUTER_TEXT_CONCURRENCY` | `300000` / `1` | |
+| `ROUTER_VISION_URL` / `ROUTER_VISION_API_KEY` / `ROUTER_VISION_MODEL` | none | optional vision engine for the tie-breaker |
+| `OCR_ROUTER_TIEBREAK` | `off` | `off` or `vision`; `vision` is a startup error without `ROUTER_VISION_URL` |
 | `WEBSCRAPER_URL` / `WEBSCRAPER_TOKEN` | `http://127.0.0.1:9119` / none | |
 | `STRATA_URL` | `http://127.0.0.1:8090` | |
 | `LICENSE_INTROSPECT_URL` | none = static tokens only | licences service `POST /license/introspect` URL; a bearer matching no `API_TOKENS` entry is introspected as a licence token |
@@ -424,6 +430,36 @@ outbox. Contract: billing-service `docs/EMITTER_GUIDE.md`.
   the step ends `skipped` (`caption_refused`) and the figure keeps its bare link.
 - **Shutdown** (SIGTERM): requests drain (≤ 30 s); each worker gives its step 10 s, then aborts and releases it
   (pending, attempt not used) for another pod. Needs `terminationGracePeriodSeconds` ≥ 120.
+
+## OCR engine routing
+Two engines serve scanned/low-text pages: the optional granite-docling v2 docling-serve (`DOCLING_VLM_URL`,
+`pipeline = vlm`) and an optional text engine on the Mistral `/ocr` contract (`ROUTER_TEXT_URL`). When the text
+engine is configured, Convert enqueues each batch of ≤ 8 contiguous pages as one OcrPages step with
+`engine: router` instead of a fixed engine; a store or tenant OCR registration still wins outright and keeps the
+`engine: provider` path.
+
+The step routes every page with a pure table (`src/pipeline/router.rs`, `RULE_ID`) over the features Convert
+already read without OCR — the page's non-whitespace characters and docling's body text/table/picture counts and
+page box, persisted per job to the artefact `convert/features.json`. Contiguous same-engine pages run as one call
+each, so a batch can legitimately run on both engines. Every decision is recorded in the step output:
+
+```json
+"routing": {"rule_id": "ocr-router-v1",
+            "pages": {"0": {"engine": "docling-vlm", "reason": "page_table"}},
+            "runs": [{"engine": "docling-vlm", "pages": [0,1], "provider": "docling-vlm",
+                      "model": "granite_docling_v2_500m"}],
+            "tiebreak": null}
+```
+
+`provider`/`model` on the step name the single engine when there is one and are null when the batch really split.
+A routed engine that is unreachable (`Retryable`) never fails the step: the other router engine runs and those
+pages are recorded with `reason: "engine_unavailable:<class>"`. The in-pod CPU sidecar is never a fallback — it
+cannot fit easyocr (measured 5.9–7.8 GiB against its 3 GiB limit).
+
+`OCR_ROUTER_TIEBREAK=vision` adds one closed-set vision question per ambiguous batch (one sampled page rendered by
+docling, a content-hash cache and a circuit breaker); it is off by default and is refused at startup without
+`ROUTER_VISION_URL`. The rule table's thresholds come from the head-to-head measurement in
+`docs/ocr-engine-routing.md`.
 
 ## providers.toml
 The deployment layer: `region`, `mode = "dev" | "production"` (default `dev`; `production` allows no
