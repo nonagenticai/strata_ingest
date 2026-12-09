@@ -30,6 +30,7 @@ use common::{FAKE_KEY, FakeStorage, STORAGE_BUCKET, TestDb, docling_url, shared_
 use strata_ingest::config::{
     Config, Mode, ProviderCfg, ProvidersFile, Region, RouterCfg, Secret, TieBreak,
 };
+use strata_ingest::db::artifacts;
 use strata_ingest::db::jobs::{self, NewJob};
 use strata_ingest::db::steps::{ClaimedStep, StepKind};
 use strata_ingest::limits::Limits;
@@ -60,6 +61,7 @@ struct Expected {
     table: Table,
     born_digital: BornDigital,
     scanned: Scanned,
+    structure: Structure,
 }
 
 #[derive(serde::Deserialize)]
@@ -77,6 +79,13 @@ struct Scanned {
     min_snippet_rate: f64,
 }
 
+/// Headings a structure-aware OCR should produce, per page (1-based keys `pageN`).
+#[derive(serde::Deserialize)]
+struct Structure {
+    #[serde(flatten)]
+    pages: HashMap<String, Vec<String>>,
+}
+
 fn expected() -> Expected {
     let raw = std::fs::read_to_string(format!("{CORPUS}/expected.toml")).expect("expected.toml");
     toml::from_str(&raw).expect("expected.toml parses")
@@ -90,6 +99,15 @@ impl Expected {
 
     fn all_snippets(&self) -> Vec<&String> {
         (1..=3).flat_map(|n| self.page(n)).collect()
+    }
+
+    /// The headings page `n` (1-based) should contain; empty when the corpus authors none.
+    fn headings(&self, n: usize) -> &[String] {
+        self.structure
+            .pages
+            .get(&format!("page{n}"))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 
@@ -1294,5 +1312,259 @@ async fn router_falls_back_to_the_other_engine_when_one_is_unreachable() {
     assert!(
         !vlm_calls.lock().await.is_empty(),
         "the VLM must have covered every page"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// D: the per-page engine measurement (not in CI; needs the two real engines)
+
+/// A path's bytes uploaded as `name`, with the same job shape [`upload`] creates.
+async fn upload_file(ctx: &Ctx, path: &std::path::Path, name: &str, options: Value) -> Uuid {
+    let body = std::fs::read(path).expect("bench document");
+    let id = Uuid::now_v7();
+    let len = body.len();
+    ctx.storage
+        .upload_bytes(
+            &original_key(tenant(), id),
+            Bytes::from(body),
+            "application/pdf",
+        )
+        .await
+        .expect("put original");
+    jobs::create_with_id(
+        &ctx.pool,
+        id,
+        NewJob {
+            tenant: tenant(),
+            store_id: Uuid::now_v7(),
+            source: json!({"kind": "upload", "filename": name, "mime": "application/pdf",
+                           "bytes": len, "scan": "clean"}),
+            options,
+        },
+    )
+    .await
+    .expect("create job")
+}
+
+/// One engine's result for one document.
+struct EngineRun {
+    job: Uuid,
+    pages: Vec<String>,
+    ms: u128,
+    ocr_pages: usize,
+}
+
+async fn run_one(e: &Env, path: &std::path::Path, name: &str) -> EngineRun {
+    let job = upload_file(&e.ctx, path, name, options("auto", false)).await;
+    let t0 = std::time::Instant::now();
+    let statuses = run_jobs(&e.ctx, &[job], default_runner()).await;
+    let ms = t0.elapsed().as_millis();
+    assert_eq!(statuses[0].0, "completed", "{name}: {statuses:?}");
+    let ocr_pages: usize = steps_of(&e.db.pool, job)
+        .await
+        .into_iter()
+        .filter(|s| s.0 == StepKind::OcrPages.as_str())
+        .map(|s| {
+            s.4.as_ref()
+                .and_then(|o| o["pages"].as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    EngineRun {
+        job,
+        pages: bundle_pages(&delivered(e, name).await),
+        ms,
+        ocr_pages,
+    }
+}
+
+/// How many of `wanted` appear (case/whitespace normalised) in `text`.
+fn found_in(text: &str, wanted: &[String]) -> usize {
+    let t = norm(text);
+    wanted.iter().filter(|w| t.contains(&norm(w))).count()
+}
+
+/// The router's per-page features as Convert wrote them.
+#[derive(serde::Deserialize, Default)]
+struct BenchFeatures {
+    #[serde(default)]
+    pages: Vec<BenchFeature>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct BenchFeature {
+    #[serde(default)]
+    chars: usize,
+    #[serde(default)]
+    texts: usize,
+    #[serde(default)]
+    tables: usize,
+    #[serde(default)]
+    pictures: usize,
+    #[serde(default)]
+    width: Option<f32>,
+    #[serde(default)]
+    height: Option<f32>,
+    #[serde(default)]
+    missing: bool,
+}
+
+/// The D measurement: both engines over the fixtures (+ `OCR_BENCH_SAMPLE_DIR` PDFs), scored per
+/// page on snippet recall and heading structure, then the rule table simulated over the same
+/// pages. Not part of CI. Run it with the deployed engines:
+///
+/// ```text
+/// OCR_BENCH_VLM_URL=… OCR_BENCH_TEXT_URL=… OCR_BENCH_TEXT_KEY=… \
+///   cargo test --test e2e -- --ignored --nocapture ocr_engine_benchmark
+/// ```
+///
+/// It asserts nothing about quality — the numbers are the artefact for
+/// `docs/ocr-engine-routing.md`; the router row is the rule table scored against the same pages.
+#[tokio::test]
+#[ignore]
+async fn ocr_engine_benchmark() {
+    let _lane = DOCLING_LANE.lock().await;
+    let vlm_url = std::env::var("OCR_BENCH_VLM_URL").expect("OCR_BENCH_VLM_URL");
+    let text_url = std::env::var("OCR_BENCH_TEXT_URL").expect("OCR_BENCH_TEXT_URL");
+    let text_key = std::env::var("OCR_BENCH_TEXT_KEY").expect("OCR_BENCH_TEXT_KEY");
+    let text_model = std::env::var("OCR_BENCH_TEXT_MODEL")
+        .unwrap_or_else(|_| "mlx-community/PaddleOCR-VL-1.5-bf16".to_string());
+
+    let text_cfg = ProviderCfg {
+        base_url: text_url,
+        dialect: "mistral".into(),
+        model: text_model,
+        api_key: Secret::new(text_key),
+        regions: vec![Region::Eu],
+        zdr: true,
+        timeout_ms: 300_000,
+        concurrency: 1,
+        rpm: None,
+        price_micros_per_unit: None,
+    };
+    let vlm_env = env_with_vlm(Providers::default(), None, Some(&vlm_url), None).await;
+    // The text engine is a real operator default here: its calls need the deployed key.
+    let text_env = {
+        let base = env(Providers::default(), Some(&text_cfg.base_url)).await;
+        let mut cfg = (*base.ctx.cfg).clone();
+        cfg.providers.ocr = Some(text_cfg.clone());
+        let ctx = Arc::new(Ctx::with_pool(base.db.pool.clone(), cfg).unwrap());
+        Env {
+            db: base.db,
+            _storage: base._storage,
+            ctx,
+            received: base.received,
+        }
+    };
+
+    let mut docs: Vec<std::path::PathBuf> = ["scanned.pdf", "mixed.pdf", "alternating.pdf"]
+        .iter()
+        .map(|f| std::path::PathBuf::from(format!("{CORPUS}/{f}")))
+        .collect();
+    if let Ok(dir) = std::env::var("OCR_BENCH_SAMPLE_DIR") {
+        let mut extra: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .expect("OCR_BENCH_SAMPLE_DIR")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "pdf"))
+            .collect();
+        extra.sort();
+        docs.append(&mut extra);
+    }
+
+    let x = expected();
+    // engine → (snippets found, snippets asked, headings found, headings asked)
+    let mut agg: HashMap<&str, (usize, usize, usize, usize)> = HashMap::new();
+    eprintln!(
+        "| doc | page | chars | texts | tables | pics | vlm snips | txt snips | vlm heads | \
+         txt heads | rule |"
+    );
+    eprintln!("|---|---|---|---|---|---|---|---|---|---|---|");
+    let (mut vlm_ms, mut txt_ms, mut vlm_pages, mut txt_pages) = (0u128, 0u128, 0usize, 0usize);
+    for path in &docs {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let vlm = run_one(&vlm_env, path, &name).await;
+        let txt = run_one(&text_env, path, &name).await;
+        vlm_ms += vlm.ms;
+        txt_ms += txt.ms;
+        vlm_pages += vlm.ocr_pages;
+        txt_pages += txt.ocr_pages;
+        // Convert is engine-independent: the VLM run's artifact is the feature table.
+        let feats: BenchFeatures =
+            match artifacts::get(&vlm_env.db.pool, vlm.job, "convert/features.json").await {
+                Ok(Some(b)) => serde_json::from_str(&b).unwrap_or_default(),
+                _ => BenchFeatures::default(),
+            };
+        for page in 0..vlm.pages.len() {
+            let want: &[String] = if page < 3 { x.page(page + 1) } else { &[] };
+            let heads: &[String] = if page < 3 { x.headings(page + 1) } else { &[] };
+            let f = feats.pages.get(page).cloned().unwrap_or_default();
+            let d = strata_ingest::pipeline::router::route(
+                &strata_ingest::pipeline::router::PageFeature {
+                    chars: f.chars,
+                    texts: f.texts,
+                    tables: f.tables,
+                    pictures: f.pictures,
+                    width: f.width,
+                    height: f.height,
+                    missing: f.missing,
+                },
+            );
+            let vs = found_in(&vlm.pages[page], want);
+            let ts = txt.pages.get(page).map(|p| found_in(p, want)).unwrap_or(0);
+            let vh = found_in(&vlm.pages[page], heads);
+            let th = txt.pages.get(page).map(|p| found_in(p, heads)).unwrap_or(0);
+            eprintln!(
+                "| {name} | {} | {} | {} | {} | {} | {vs}/{} | {ts}/{} | {vh}/{} | {th}/{} | {} |",
+                page + 1,
+                f.chars,
+                f.texts,
+                f.tables,
+                f.pictures,
+                want.len(),
+                want.len(),
+                heads.len(),
+                heads.len(),
+                d.rule,
+            );
+            for (engine, snips, hs) in [("docling-vlm", vs, vh), ("text", ts, th)] {
+                let a = agg.entry(engine).or_default();
+                a.0 += snips;
+                a.1 += want.len();
+                a.2 += hs;
+                a.3 += heads.len();
+            }
+            let (snips, hs) = match d.engine {
+                strata_ingest::pipeline::router::Engine::Vlm => (vs, vh),
+                strata_ingest::pipeline::router::Engine::Text => (ts, th),
+            };
+            let a = agg.entry("router").or_default();
+            a.0 += snips;
+            a.1 += want.len();
+            a.2 += hs;
+            a.3 += heads.len();
+        }
+    }
+    let rate = |found: usize, asked: usize| found as f64 / asked.max(1) as f64;
+    eprintln!();
+    eprintln!("| engine | snippet recall | heading recall | latency |");
+    eprintln!("|---|---|---|---|");
+    for (engine, ms, pages) in [
+        ("docling-vlm", vlm_ms, vlm_pages),
+        ("text", txt_ms, txt_pages),
+    ] {
+        let (s, st, h, ht) = agg[engine];
+        eprintln!(
+            "| {engine} | {s}/{st} = {:.3} | {h}/{ht} = {:.3} | {} ms/page |",
+            rate(s, st),
+            rate(h, ht),
+            ms / pages.max(1) as u128
+        );
+    }
+    let (s, st, h, ht) = agg["router"];
+    eprintln!(
+        "| router (rule table) | {s}/{st} = {:.3} | {h}/{ht} = {:.3} | mixed |",
+        rate(s, st),
+        rate(h, ht)
     );
 }

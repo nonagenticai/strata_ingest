@@ -1431,33 +1431,32 @@ async fn ocr_with_router(
 
     // 2. The tie-breaker: one sampled page for the whole batch, and only inside the band.
     let mut tiebreak = Value::Null;
-    if engines.tiebreak == crate::config::TieBreak::Vision {
-        if let Some(sample) = plans
+    if engines.tiebreak == crate::config::TieBreak::Vision
+        && let Some(sample) = plans
             .iter()
             .find(|p| p.reason == "sparse_text")
             .map(|p| p.page)
-        {
-            match tiebreak_batch(ctx, engines, &bytes, &input.mime, sample).await {
-                Ok(Some(t)) => {
-                    if let Some(engine) = t.engine {
-                        for plan in plans.iter_mut().filter(|p| p.reason == "sparse_text") {
-                            plan.engine = engine;
-                            plan.reason = "tiebreak".to_string();
-                        }
+    {
+        match tiebreak_batch(ctx, engines, &bytes, &input.mime, sample).await {
+            Ok(Some(t)) => {
+                if let Some(engine) = t.engine {
+                    for plan in plans.iter_mut().filter(|p| p.reason == "sparse_text") {
+                        plan.engine = engine;
+                        plan.reason = "tiebreak".to_string();
                     }
-                    tiebreak = json!({
-                        "sampled_page": sample, "label": t.label,
-                        "engine": t.engine.map(Engine::as_str),
-                    });
                 }
-                Ok(None) => tiebreak = json!({ "skipped": "breaker_open" }),
-                Err(e) => {
-                    tracing::warn!(
-                        job = %step.job_id, error = %e.message,
-                        "OCR tie-breaker failed; the rule table stands"
-                    );
-                    tiebreak = json!({ "skipped": "error", "class": e.class.as_str() });
-                }
+                tiebreak = json!({
+                    "sampled_page": sample, "label": t.label,
+                    "engine": t.engine.map(Engine::as_str),
+                });
+            }
+            Ok(None) => tiebreak = json!({ "skipped": "breaker_open" }),
+            Err(e) => {
+                tracing::warn!(
+                    job = %step.job_id, error = %e.message,
+                    "OCR tie-breaker failed; the rule table stands"
+                );
+                tiebreak = json!({ "skipped": "error", "class": e.class.as_str() });
             }
         }
     }
@@ -1472,38 +1471,34 @@ async fn ocr_with_router(
         let mut engine = run.engine;
         let mut outcome = match engine {
             Engine::Vlm => router_vlm_run(ctx, &bytes, filename, &run.pages, expected).await,
-            Engine::Text => {
-                router_text_run(ctx, step, engines, &bytes, &input.mime, &run.pages).await
-            }
+            Engine::Text => router_text_run(step, engines, &bytes, &input.mime, &run.pages).await,
         };
-        if let Err(e) = &outcome {
-            if e.class == ErrorClass::Retryable {
-                let other = match engine {
-                    Engine::Vlm => Engine::Text,
-                    Engine::Text => Engine::Vlm,
-                };
-                let retry = match other {
-                    Engine::Vlm => {
-                        router_vlm_run(ctx, &bytes, filename, &run.pages, expected).await
-                    }
-                    Engine::Text => {
-                        router_text_run(ctx, step, engines, &bytes, &input.mime, &run.pages).await
-                    }
-                };
-                if let Ok(pages) = retry {
-                    tracing::warn!(
-                        job = %step.job_id, from = engine.as_str(), to = other.as_str(),
-                        error = %e.message, "a routed OCR engine was unavailable; the other ran"
-                    );
-                    engine = other;
-                    // The record must name the engine that actually ran, never the one that did
-                    // not: rewrite those pages' decisions and say why.
-                    for plan in plans.iter_mut().filter(|p| run.pages.contains(&p.page)) {
-                        plan.engine = other;
-                        plan.reason = format!("engine_unavailable:{}", e.class.as_str());
-                    }
-                    outcome = Ok(pages);
+        if let Err(e) = &outcome
+            && e.class == ErrorClass::Retryable
+        {
+            let other = match engine {
+                Engine::Vlm => Engine::Text,
+                Engine::Text => Engine::Vlm,
+            };
+            let retry = match other {
+                Engine::Vlm => router_vlm_run(ctx, &bytes, filename, &run.pages, expected).await,
+                Engine::Text => {
+                    router_text_run(step, engines, &bytes, &input.mime, &run.pages).await
                 }
+            };
+            if let Ok(pages) = retry {
+                tracing::warn!(
+                    job = %step.job_id, from = engine.as_str(), to = other.as_str(),
+                    error = %e.message, "a routed OCR engine was unavailable; the other ran"
+                );
+                engine = other;
+                // The record must name the engine that actually ran, never the one that did
+                // not: rewrite those pages' decisions and say why.
+                for plan in plans.iter_mut().filter(|p| run.pages.contains(&p.page)) {
+                    plan.engine = other;
+                    plan.reason = format!("engine_unavailable:{}", e.class.as_str());
+                }
+                outcome = Ok(pages);
             }
         }
         let pages = outcome?;
@@ -1605,7 +1600,6 @@ async fn router_vlm_run(
 /// Runs pages on the router's text engine (Mistral `/ocr`, whole original + page subset). Local
 /// GPU, so no metering event. A page the engine did not answer fails `ocr_missing_page`.
 async fn router_text_run(
-    ctx: &Ctx,
     step: &ClaimedStep,
     router: &crate::pipeline::Router,
     bytes: &bytes::Bytes,

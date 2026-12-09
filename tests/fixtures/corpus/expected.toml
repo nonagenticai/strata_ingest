@@ -40,3 +40,10 @@ files = ["born_digital.pdf", "tables.docx", "book.epub", "slides.pptx", "page.ht
 # docling-cpu OCR (easyocr) of scanned.pdf must find at least this share of all page snippets.
 [scanned]
 min_snippet_rate = 0.8
+
+# Headings a structure-aware OCR should produce, per page of scanned.pdf (normalised,
+# case-insensitive). PaddleOCR emits none: the router's table-vs-text rule is scored on this.
+[structure]
+page1 = ["Quillmere Harbour Survey", "Northern Breakwater"]
+page2 = ["Channel Soundings"]
+page3 = ["Lighthouse and Signals", "Recommendations"]
