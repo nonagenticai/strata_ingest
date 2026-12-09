@@ -642,12 +642,28 @@ async fn convert_pdf_windows(
             append("");
             missing.push(p as usize);
         }
-        if !r.markdown.is_empty() {
+        // Append the window's pages even when its markdown is empty (a blank page reports
+        // `page_count = 1` with `md_content = ""`); skipping it shifts every later page down one
+        // against the absolute page numbers in `page_stats` and the OCR batches.
+        if r.page_count > 0 || !r.markdown.is_empty() {
             append(&r.markdown);
         }
         for p in last.saturating_sub(tail) + 1..=last {
             append("");
             missing.push(p as usize);
+        }
+        if r.page_count == 0 && r.status == "partial_success" {
+            // The whole requested window failed: keep one blank page per requested page and walk
+            // on. An empty window with `success` is the document ending, handled just below.
+            for p in first..=last {
+                append("");
+                missing.push(p as usize);
+            }
+            if last >= max {
+                break;
+            }
+            first = last + 1;
+            continue;
         }
         if r.page_count == 0 {
             // A window past the document's last page (no markdown), or a docling answer without

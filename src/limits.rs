@@ -88,10 +88,11 @@ pub const MAX_RELEASE_REFUNDS: i32 = 3;
 /// Working ceiling of one step run (time spent waiting for a shared slot excluded); past it the run is abandoned as Retryable `step_timeout`
 /// (a hung docling/provider call must not hold a worker for ever). Per kind, see
 /// [`step_deadline`].
-/// Above docling's 1800 s client timeout (`infra::docling::TIMEOUT`), so a slow window fails as
-/// a classified docling timeout, not as `step_timeout`. A PDF is converted in windows of
-/// [`Limits::convert_pages_per_window`] pages (up to 500 pages = 16 windows at the default), so
-/// the step ceiling covers the whole document, not one request.
+/// Ceiling of a NON-windowed Convert (text/office formats) and the floor of a PDF's. A PDF is
+/// converted in windows of [`Limits::convert_pages_per_window`] pages, each request bounded by
+/// docling's client timeout [`crate::infra::docling::TIMEOUT_S`]; [`Limits::convert_deadline`]
+/// scales the ceiling with the window count so a slow window always fails as the classified
+/// docling timeout instead of killing the step mid-walk (`step_timeout`).
 pub const STEP_DEADLINE_CONVERT_S: u64 = 3600;
 pub const STEP_DEADLINE_OCR_PAGES_S: u64 = 600;
 pub const STEP_DEADLINE_CAPTION_S: u64 = 120;
@@ -181,6 +182,21 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// The working ceiling of one Convert run: one docling request per page window, each bounded
+    /// by [`crate::infra::docling::TIMEOUT_S`], plus the non-windowed ceiling. Without the
+    /// scaling a 500-page book (16 windows) could never finish inside a fixed 3600 s ceiling, and
+    /// a slow third window would be killed as `step_timeout` instead of the classified docling
+    /// timeout. Each request stays capped, so this only bounds how many windows may be walked.
+    pub fn convert_deadline(&self) -> std::time::Duration {
+        let windows = (u64::from(self.max_pdf_pages) + 1)
+            .div_ceil(u64::try_from(self.convert_pages_per_window.max(1)).unwrap_or(1));
+        let secs = windows
+            .saturating_mul(crate::infra::docling::TIMEOUT_S)
+            .saturating_add(STEP_DEADLINE_DEFAULT_S)
+            .max(STEP_DEADLINE_CONVERT_S);
+        std::time::Duration::from_secs(secs)
+    }
+
     /// Defaults overridden by `STRATA_INGEST_*` entries of `env`. Every number must be >= 1.
     pub fn from_map(env: &HashMap<String, String>) -> Result<Self> {
         let d = Limits::default();
@@ -274,7 +290,8 @@ mod tests {
     use crate::db::steps::StepKind;
 
     /// A step queued behind one maximal heavy-slot holder must get the slot before its wait
-    /// bound: the bound exceeds every holder's deadline (a Convert runs up to 3600 s).
+    /// bound: the bound exceeds the fixed Convert ceiling. A multi-window Convert whose scaled
+    /// deadline is longer is served by `slot_wait_timeout` requeues (no attempt is used).
     #[test]
     fn slot_wait_bound_exceeds_every_heavy_slot_holder() {
         for kind in [StepKind::Convert, StepKind::OcrPages] {
@@ -283,5 +300,38 @@ mod tests {
                 "{kind:?}: {SLOT_WAIT_MAX_S} s"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod convert_deadline_tests {
+    use super::*;
+
+    /// A PDF is walked one docling request per window; the Convert ceiling must cover every
+    /// window, or a slow late window is killed as `step_timeout` instead of the classified
+    /// docling timeout.
+    #[test]
+    fn convert_deadline_covers_every_window() {
+        let l = Limits::default();
+        let windows = u64::from(l.max_pdf_pages).div_ceil(l.convert_pages_per_window as u64);
+        assert!(windows > 1, "the default corpus is multi-window: {windows}");
+        assert!(
+            l.convert_deadline().as_secs() >= windows * crate::infra::docling::TIMEOUT_S,
+            "{} windows × {} s",
+            windows,
+            crate::infra::docling::TIMEOUT_S
+        );
+        // Three one-page windows: three request ceilings plus the floor.
+        let small = Limits {
+            convert_pages_per_window: 1,
+            max_pdf_pages: 2,
+            ..Limits::default()
+        };
+        assert_eq!(
+            small.convert_deadline().as_secs(),
+            3 * crate::infra::docling::TIMEOUT_S + STEP_DEADLINE_DEFAULT_S
+        );
+        // Never below the non-windowed ceiling.
+        assert!(small.convert_deadline().as_secs() >= STEP_DEADLINE_CONVERT_S);
     }
 }

@@ -1516,20 +1516,19 @@ async fn ocr_engine_benchmark() {
         txt_ms += txt.ms;
         vlm_pages += vlm.ocr_pages.len();
         txt_pages += txt.ocr_pages.len();
-        if vlm.ocr_pages != txt.ocr_pages {
-            eprintln!(
-                "!! {name}: the engines OCR'd different pages: vlm {:?} text {:?}",
-                vlm.ocr_pages, txt.ocr_pages
-            );
-        }
+        assert_eq!(
+            vlm.ocr_pages, txt.ocr_pages,
+            "{name}: the two runs must OCR the same pages to be comparable"
+        );
         let scored = fixtures.contains(&name.as_str());
         for &page in &vlm.ocr_pages {
-            let want: &[String] = if scored {
+            let known = scored && (page as usize) < 3;
+            let want: &[String] = if known {
                 x.page(page as usize + 1)
             } else {
                 &[]
             };
-            let heads: &[String] = if scored {
+            let heads: &[String] = if known {
                 x.headings(page as usize + 1)
             } else {
                 &[]
@@ -1539,9 +1538,13 @@ async fn ocr_engine_benchmark() {
             } else {
                 &[]
             };
+            let empty = String::new();
             for (engine, md) in [
-                ("docling-vlm", &vlm.pages[page as usize]),
-                ("text", &txt.pages[page as usize]),
+                (
+                    "docling-vlm",
+                    vlm.pages.get(page as usize).unwrap_or(&empty),
+                ),
+                ("text", txt.pages.get(page as usize).unwrap_or(&empty)),
             ] {
                 let s = found_in(md, want);
                 let h = headings_found(md, heads);
