@@ -33,7 +33,8 @@ use crate::providers::{ErrorClass, classify};
 
 /// Large documents (hundreds of pages, `table_mode=accurate` on CPU) take many minutes
 /// (rulings R37). The Convert step deadline sits above this.
-pub const TIMEOUT: Duration = Duration::from_secs(1800);
+pub const TIMEOUT_S: u64 = 1800;
+pub const TIMEOUT: Duration = Duration::from_secs(TIMEOUT_S);
 /// Largest docling answer read (rulings R37): md + json with every picture embedded can be
 /// hundreds of MB for an image-heavy PDF. Past it → InvalidRequest `conversion_too_large`.
 pub const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
@@ -633,14 +634,16 @@ fn too_large(max: u64) -> StepError {
 /// `[METAL] Insufficient Memory` on a request that succeeded on the next attempt). Everything
 /// not named here stays `InvalidRequest` - a document docling refuses fails the same way again.
 fn failure_is_transient(errors: &[String]) -> bool {
+    // Device markers are specific on purpose: a bare "metal"/"cuda"/"mps" also matches prose
+    // ("timestamps", "glimpse", "metallic"), which would retry a terminal failure ten times.
     const MARKERS: &[&str] = &[
         "insufficient memory",
         "out of memory",
         "oom",
         "cannot allocate",
-        "metal",
-        "cuda",
-        "mps",
+        "cuda error",
+        "cuda out of memory",
+        "mps backend",
         "deadline",
         "timed out",
     ];
@@ -854,6 +857,11 @@ mod tests {
         assert!(!failure_is_transient(&s(
             "preprocessing: PdfiumError: Failed to load the document"
         )));
+        // Prose that merely contains a device name is not a device failure.
+        assert!(!failure_is_transient(&s(
+            "table extraction: timestamps are not monotonic"
+        )));
+        assert!(!failure_is_transient(&s("a glimpse of metallic ink")));
         assert!(!failure_is_transient(&[]));
     }
 }

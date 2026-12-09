@@ -71,8 +71,9 @@ impl OcrMode {
     }
 }
 
-/// Batches sorted, distinct `pages` into runs of consecutive pages, each cut into chunks of at
-/// most `max`. Every batch is contiguous, so its key `p{first}-{last}` names exactly its pages.
+/// Batches `pages` into runs of consecutive pages, each cut into chunks of at most `max`. The
+/// input must be sorted and distinct (every caller's is); a duplicate would open a second batch.
+/// Every batch is contiguous, so its key `p{first}-{last}` names exactly its pages.
 pub fn ocr_batches(pages: &[u32], max: usize) -> Vec<Vec<u32>> {
     let max = max.max(1);
     let mut batches: Vec<Vec<u32>> = Vec::new();

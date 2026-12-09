@@ -410,7 +410,7 @@ outbox. Contract: billing-service `docs/EMITTER_GUIDE.md`.
   lengthens the wait (capped at 300 s). storage_service / webscraper 401/403 (licence-service blips) are retried.
 - **Fairness**: workers claim the step of the job with the fewest running steps first, then the oldest.
 - **Deadlines** count work only: waiting for a provider permit/rpm slot, the pod's Convert slot or a storage
-  upload slot is excluded and bounded on its own (30 min → `slot_wait_timeout`, retried).
+  upload slot is excluded and bounded on its own (65 min / 3900 s → `slot_wait_timeout`, requeued).
 - **Large documents**: `MAX_PDF_PAGES` 500 (docling is asked for at most one page more);
   `CONVERT_PAGES_PER_WINDOW` (`STRATA_INGEST_CONVERT_PAGES_PER_WINDOW`, default 32) — Convert sends docling one
   window of at most that many pages per request and joins the windows on the page-break marker, because docling

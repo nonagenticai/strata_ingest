@@ -1208,6 +1208,9 @@ use strata_ingest::pipeline::figures::extract_figures;
 use strata_ingest::pipeline::triage::{low_text_pages, split_pages};
 
 type Captured = Arc<tokio::sync::Mutex<Vec<(HeaderMap, Vec<u8>)>>>;
+/// The fake-docling state of the damaged-window tests: the document's pages and the window that
+/// misbehaves.
+type Damaged = Arc<(Vec<String>, (usize, usize))>;
 
 /// A docling-serve stand-in answering every convert with `md`; captures each request.
 async fn docling_fake(md: String) -> (String, Captured) {
@@ -2450,4 +2453,250 @@ async fn unreferenced_page_images_are_appended_and_capped() {
         .collect();
     assert_eq!(captions.len(), MAX_PAGE_IMAGES);
     assert!(captions.iter().all(|c| c.2 == "skipped"));
+}
+
+/// A docling-serve stand-in like [`docling_windowed`], except that one requested window answers
+/// `partial_success` with its FIRST page missing — docling's shape when a page fails: the
+/// reported range shrinks and the failed edge page appears only in `errors`.
+async fn docling_windowed_partial(
+    pages: Vec<String>,
+    partial: (usize, usize),
+) -> (String, Captured) {
+    let captured: Captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let app =
+        Router::new()
+            .route(
+                "/v1/convert/file",
+                post(
+                    |State((cap, st)): State<(Captured, Damaged)>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let req = (headers, body.to_vec());
+                        cap.lock().await.push(req.clone());
+                        let (pages, partial) = &*st;
+                        let range = form_field(&req, "page_range");
+                        let (first, last) = match range.as_slice() {
+                            [a, b] => (
+                                a.parse::<usize>().expect("page_range first"),
+                                b.parse::<usize>().expect("page_range last"),
+                            ),
+                            _ => (1, pages.len().max(1)),
+                        };
+                        let mut window: Vec<usize> =
+                            (first..=last).filter(|p| *p <= pages.len()).collect();
+                        let mut status = "success";
+                        let mut errors = Vec::new();
+                        if (first, last) == *partial {
+                            // The first page of the window fails; the rest is converted.
+                            if !window.is_empty() {
+                                window.remove(0);
+                            }
+                            status = "partial_success";
+                            errors = vec![json!({"error_message": "PdfiumError: page failed"})];
+                        }
+                        if window.is_empty() {
+                            return axum::Json(json!({
+                                "document": null, "status": "success", "errors": [],
+                                "processing_time": 0.1, "timings": {}
+                            }));
+                        }
+                        let md = window
+                            .iter()
+                            .map(|p| pages[p - 1].clone())
+                            .collect::<Vec<_>>()
+                            .join(&format!("\n\n{PAGE_BREAK}\n\n"));
+                        let keys: serde_json::Map<String, Value> = window
+                            .iter()
+                            .map(|p| (p.to_string(), json!({"width": 612, "height": 792})))
+                            .collect();
+                        axum::Json(json!({
+                            "document": {"filename": "document.pdf", "md_content": md,
+                                         "json_content": {"pages": keys}},
+                            "status": status, "errors": errors,
+                            "processing_time": 0.1, "timings": {}
+                        }))
+                    },
+                ),
+            )
+            .with_state((captured.clone(), Arc::new((pages, partial))));
+    (spawn(app).await, captured)
+}
+
+/// A window whose first page failed must not end the walk: the remaining windows are still
+/// requested, the failed page is a blank page in the joined document (never a shift), and the
+/// failure is recorded as missing.
+#[tokio::test]
+async fn convert_keeps_walking_after_a_partial_window() {
+    let pages: Vec<String> = (1..=5).map(rich).collect();
+    let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
+    let (docling_url, docling) = docling_windowed_partial(pages.clone(), (3, 4)).await;
+    let mut cfg = config(&db, &storage, UNUSED_URL);
+    cfg.docling_url = docling_url;
+    cfg.limits = Limits {
+        convert_pages_per_window: 2,
+        ..Limits::default()
+    };
+    let ctx = Arc::new(Ctx::with_pool(db.pool.clone(), cfg).unwrap());
+
+    let job = upload_with(&ctx, "book.pdf", fixture("sample.pdf"), opts("off", false)).await;
+    run_jobs(&ctx, &db.pool, &[job]).await;
+    assert_eq!(job_row(&db.pool, job).await.0, "completed");
+
+    let ranges: Vec<Vec<String>> = docling
+        .lock()
+        .await
+        .iter()
+        .map(|r| form_field(r, "page_range"))
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![
+            vec!["1".to_string(), "2".to_string()],
+            vec!["3".to_string(), "4".to_string()],
+            vec!["5".to_string(), "6".to_string()],
+        ],
+        "a damaged window must not truncate the book"
+    );
+    let cj = convert_json(&ctx, job).await;
+    let got = cj["pages"].as_array().expect("pages");
+    assert_eq!(got.len(), 5, "one segment per document page: {got:?}");
+    assert_eq!(got[0], json!(rich(1)));
+    assert_eq!(got[1], json!(rich(2)));
+    assert_eq!(got[2], json!(""), "the failed page 3 is blank, not shifted");
+    assert_eq!(got[3], json!(rich(4)));
+    assert_eq!(got[4], json!(rich(5)));
+    let out = convert_output(&db.pool, job).await;
+    assert_eq!(out["docling"]["status"], "partial_success");
+    assert_eq!(out["docling"]["missing_pages"], json!([3]));
+    assert_eq!(out["docling"]["windows"], 3);
+}
+
+/// A docling stand-in whose chosen window fails COMPLETELY: `document: null` under
+/// `partial_success`, the shape the client turns into zero pages.
+async fn docling_window_fail_all(pages: Vec<String>, window: (usize, usize)) -> (String, Captured) {
+    let captured: Captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let app =
+        Router::new()
+            .route(
+                "/v1/convert/file",
+                post(
+                    |State((cap, st)): State<(Captured, Damaged)>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let req = (headers, body.to_vec());
+                        cap.lock().await.push(req.clone());
+                        let (pages, bad) = &*st;
+                        let range = form_field(&req, "page_range");
+                        let (first, last) = match range.as_slice() {
+                            [a, b] => (
+                                a.parse::<usize>().expect("page_range first"),
+                                b.parse::<usize>().expect("page_range last"),
+                            ),
+                            _ => (1, pages.len().max(1)),
+                        };
+                        if (first, last) == *bad {
+                            return axum::Json(json!({
+                                "document": null, "status": "partial_success",
+                                "errors": [{"error_message": "PdfiumError: every page failed"}],
+                                "processing_time": 0.1, "timings": {}
+                            }));
+                        }
+                        let window: Vec<usize> =
+                            (first..=last).filter(|p| *p <= pages.len()).collect();
+                        if window.is_empty() {
+                            return axum::Json(json!({
+                                "document": null, "status": "success", "errors": [],
+                                "processing_time": 0.1, "timings": {}
+                            }));
+                        }
+                        let md = window
+                            .iter()
+                            .map(|p| pages[p - 1].clone())
+                            .collect::<Vec<_>>()
+                            .join(&format!("\n\n{PAGE_BREAK}\n\n"));
+                        let keys: serde_json::Map<String, Value> = window
+                            .iter()
+                            .map(|p| (p.to_string(), json!({"width": 612, "height": 792})))
+                            .collect();
+                        axum::Json(json!({
+                            "document": {"filename": "document.pdf", "md_content": md,
+                                         "json_content": {"pages": keys}},
+                            "status": "success", "errors": [],
+                            "processing_time": 0.1, "timings": {}
+                        }))
+                    },
+                ),
+            )
+            .with_state((captured.clone(), Arc::new((pages, window))));
+    (spawn(app).await, captured)
+}
+
+/// A window that fails completely must not end the walk either: its pages stay blank and the
+/// next windows are still requested.
+#[tokio::test]
+async fn convert_keeps_walking_after_a_fully_failed_window() {
+    let pages: Vec<String> = (1..=5).map(rich).collect();
+    let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
+    let (docling_url, docling) = docling_window_fail_all(pages.clone(), (3, 4)).await;
+    let mut cfg = config(&db, &storage, UNUSED_URL);
+    cfg.docling_url = docling_url;
+    cfg.limits = Limits {
+        convert_pages_per_window: 2,
+        ..Limits::default()
+    };
+    let ctx = Arc::new(Ctx::with_pool(db.pool.clone(), cfg).unwrap());
+    let job = upload_with(&ctx, "book.pdf", fixture("sample.pdf"), opts("off", false)).await;
+    run_jobs(&ctx, &db.pool, &[job]).await;
+    assert_eq!(job_row(&db.pool, job).await.0, "completed");
+    assert_eq!(
+        docling
+            .lock()
+            .await
+            .iter()
+            .map(|r| form_field(r, "page_range"))
+            .collect::<Vec<_>>(),
+        vec![
+            vec!["1".to_string(), "2".to_string()],
+            vec!["3".to_string(), "4".to_string()],
+            vec!["5".to_string(), "6".to_string()],
+        ]
+    );
+    let cj = convert_json(&ctx, job).await;
+    let got = cj["pages"].as_array().expect("pages");
+    assert_eq!(
+        got,
+        &vec![
+            json!(rich(1)),
+            json!(rich(2)),
+            json!(""),
+            json!(""),
+            json!(rich(5))
+        ]
+    );
+    let out = convert_output(&db.pool, job).await;
+    assert_eq!(out["docling"]["missing_pages"], json!([3, 4]));
+}
+
+/// A one-page window with an empty markdown is still a page: it must not shift later pages.
+#[tokio::test]
+async fn convert_keeps_a_blank_page_at_window_width_one() {
+    let pages = vec!["".to_string(), rich(2), rich(3)];
+    let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
+    let (docling_url, _) = docling_windowed(pages).await;
+    let mut cfg = config(&db, &storage, UNUSED_URL);
+    cfg.docling_url = docling_url;
+    cfg.limits = Limits {
+        convert_pages_per_window: 1,
+        ..Limits::default()
+    };
+    let ctx = Arc::new(Ctx::with_pool(db.pool.clone(), cfg).unwrap());
+    let job = upload_with(&ctx, "book.pdf", fixture("sample.pdf"), opts("off", false)).await;
+    run_jobs(&ctx, &db.pool, &[job]).await;
+    assert_eq!(job_row(&db.pool, job).await.0, "completed");
+    let cj = convert_json(&ctx, job).await;
+    assert_eq!(
+        cj["pages"].as_array().expect("pages"),
+        &vec![json!(""), json!(rich(2)), json!(rich(3))],
+        "the blank first page must not shift the rest"
+    );
 }

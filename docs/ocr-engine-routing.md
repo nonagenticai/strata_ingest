@@ -21,17 +21,19 @@ Both are the estate's own GPUs; neither call is billed beyond the `local_gpu` us
 ## Method
 
 `tests/e2e.rs::ocr_engine_benchmark` (`#[ignore]`) runs one ingest job per engine per document
-through the real pipeline (real docling for Convert, the real engine for OCR) and scores the
-delivered bundle page by page:
+through the real pipeline (real docling for Convert, the real engine for OCR). It scores only the
+pages the OcrPages step actually OCR'd — the low-text ones the router exists for — and only for the
+fixtures, the only documents with ground truth:
 
 - **snippet recall** — the per-page distinctive snippets in `tests/fixtures/corpus/expected.toml`,
   matched case- and whitespace-insensitively;
-- **heading recall** — the `[structure]` headings a structure-aware OCR should produce;
+- **heading recall** — the `[structure]` headings present as markdown headings (`#`/`##`…), which
+  is the structure a glyph-only engine loses;
+- **table rows** — each expected row's cells on one markdown table row;
 - **latency** — wall time per OCR'd page (job wall time ÷ pages the OcrPages step OCR'd).
 
-The rule table is then simulated over the same pages from the features Convert wrote to
-`convert/features.json`, so the router row is scored on exactly the pages the two engines were
-scored on.
+A document supplied through `OCR_BENCH_SAMPLE_DIR` is measured for latency and OCR'd volume and
+printed, but never scored against the fixtures' snippets: it has no ground truth of its own.
 
 Reproduction (from this repository, with the engines reachable):
 

@@ -211,11 +211,16 @@ async fn process(
         opts.heartbeat,
         lost.clone(),
     ));
-    let deadline = opts.deadline.unwrap_or_else(|| step_deadline(step.kind));
+    let kind = step.kind;
+    // A PDF Convert walks one window per docling request, so its ceiling scales with the window
+    // count; every other kind keeps its fixed deadline.
+    let deadline = opts.deadline.unwrap_or_else(|| match kind {
+        steps::StepKind::Convert => ctx.cfg.limits.convert_deadline(),
+        _ => step_deadline(kind),
+    });
     let clock = StepClock::new();
     let mut changed = clock.subscribe();
     let run = clock.clone().scope(runner(ctx.clone(), step.clone()));
-    let kind = step.kind;
     let mut work = tokio::spawn(run.in_current_span());
     let start = Instant::now();
     // Once shutdown starts, the step gets `shutdown_grace` to finish; then it is released.

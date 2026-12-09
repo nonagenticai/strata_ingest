@@ -25,7 +25,7 @@ use strata_ingest::db::jobs::{self, NewJob};
 use strata_ingest::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use strata_ingest::infra::docling::PAGE_BREAK;
 use strata_ingest::limits::Limits;
-use strata_ingest::pipeline::{Ctx, original_key};
+use strata_ingest::pipeline::{Ctx, original_key, run_step};
 use strata_ingest::testutil::spawn;
 use strata_ingest::worker::{StepRunner, WorkerOpts, run_workers_with};
 
@@ -1582,4 +1582,43 @@ async fn a_carried_meter_whose_completion_is_fenced_out_is_recorded_by_the_worke
         tries + 1,
         "every try failed, then the worker's own insert stood"
     );
+}
+
+/// A step planned for the VLM docling-serve, running on a pod without it (a rolling deploy or a
+/// config change between Convert and OcrPages), must fail Retryable — never quietly re-run on the
+/// in-pod sidecar, whose easyocr peak (5.9-7.8 GiB) exceeds its 3 GiB limit and would take Convert
+/// down for every job.
+#[tokio::test]
+async fn a_vlm_ocr_step_without_the_vlm_host_never_runs_on_the_sidecar() {
+    let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
+    let ctx = Arc::new(Ctx::with_pool(db.pool.clone(), config(&db, &storage)).unwrap());
+    let job = upload(
+        &ctx,
+        "doc.pdf",
+        three_page_pdf(),
+        json!({"ocr": "auto", "captions": false}),
+    )
+    .await;
+    sqlx::query("UPDATE ingest_jobs SET status = 'running', meta = $2 WHERE id = $1")
+        .bind(job)
+        .bind(json!({"mime": "application/pdf", "pages": 3}))
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let step = ClaimedStep {
+        id: 1,
+        job_id: job,
+        tenant: tenant(),
+        kind: StepKind::OcrPages,
+        key: "vlm-p0-2".to_string(),
+        attempt: 1,
+        input: json!({"pages": [0, 1, 2], "engine": "docling-vlm", "mime": "application/pdf"}),
+    };
+    let err = run_step(&ctx, &step)
+        .await
+        .expect_err("must fail, not fall back");
+    assert_eq!(err.class, strata_ingest::providers::ErrorClass::Retryable);
+    assert_eq!(err.code, "convert_unavailable");
+    assert!(err.message.contains("VLM"), "{}", err.message);
 }
