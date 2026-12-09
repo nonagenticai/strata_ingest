@@ -338,7 +338,7 @@ print redacted config, non-zero on error), `migrate` (needs only `STRATA_INGEST_
 | `ROUTER_TEXT_URL` / `ROUTER_TEXT_API_KEY` / `ROUTER_TEXT_MODEL` | none (router off) / — / — | per-page OCR engine router: the text engine (Mistral `/ocr` contract); requires `DOCLING_VLM_URL` (the VLM engine) |
 | `ROUTER_TEXT_TIMEOUT_MS` / `ROUTER_TEXT_CONCURRENCY` | `300000` / `1` | |
 | `ROUTER_VISION_URL` / `ROUTER_VISION_API_KEY` / `ROUTER_VISION_MODEL` | none | optional vision engine for the tie-breaker |
-| `OCR_ROUTER_TIEBREAK` | `off` | `off` or `vision`; `vision` is a startup error without `ROUTER_VISION_URL` |
+| `OCR_ROUTER_TIEBREAK` | `off` | `off`; `vision` is refused (the measured table has no ambiguous band) |
 | `WEBSCRAPER_URL` / `WEBSCRAPER_TOKEN` | `http://127.0.0.1:9119` / none | |
 | `STRATA_URL` | `http://127.0.0.1:8090` | |
 | `LICENSE_INTROSPECT_URL` | none = static tokens only | licences service `POST /license/introspect` URL; a bearer matching no `API_TOKENS` entry is introspected as a licence token |
@@ -438,13 +438,16 @@ engine is configured, Convert enqueues each batch of ≤ 8 contiguous pages as o
 `engine: router` instead of a fixed engine; a store or tenant OCR registration still wins outright and keeps the
 `engine: provider` path.
 
-The step routes every page with a pure table (`src/pipeline/router.rs`, `RULE_ID`) over the features Convert
+The step routes every page with a pure table (`src/pipeline/router.rs`, `ocr-router-v2`) over the features Convert
 already read without OCR — the page's non-whitespace characters and docling's body text/table/picture counts and
-page box, persisted per job to the artefact `convert/features.json`. Contiguous same-engine pages run as one call
-each, so a batch can legitimately run on both engines. Every decision is recorded in the step output:
+page box, persisted per job to the artefact `convert/features.json`. **Measured 2026-12-09, every page class goes to
+the VLM**: the text engine tied snippet recall and lost every heading and table row at ~5× the latency, so it is
+reachable only as the degradation target, not as a routing choice (`docs/ocr-engine-routing.md`). Contiguous
+same-engine pages run as one call each, so a batch can still run on both engines. Every decision is recorded in the
+step output:
 
 ```json
-"routing": {"rule_id": "ocr-router-v1",
+"routing": {"rule_id": "ocr-router-v2",
             "pages": {"0": {"engine": "docling-vlm", "reason": "page_table"}},
             "runs": [{"engine": "docling-vlm", "pages": [0,1], "provider": "docling-vlm",
                       "model": "granite_docling_v2_500m"}],
@@ -456,10 +459,9 @@ A routed engine that is unreachable (`Retryable`) never fails the step: the othe
 pages are recorded with `reason: "engine_unavailable:<class>"`. The in-pod CPU sidecar is never a fallback — it
 cannot fit easyocr (measured 5.9–7.8 GiB against its 3 GiB limit).
 
-`OCR_ROUTER_TIEBREAK=vision` adds one closed-set vision question per ambiguous batch (one sampled page rendered by
-docling, a content-hash cache and a circuit breaker); it is off by default and is refused at startup without
-`ROUTER_VISION_URL`. The rule table's thresholds come from the head-to-head measurement in
-`docs/ocr-engine-routing.md`.
+`OCR_ROUTER_TIEBREAK=vision` is refused at startup: the measured table has no ambiguous band for a tie-breaker to
+decide. The router is not enabled in the deployment; with `ROUTER_TEXT_URL` unset the fixed-engine behaviour above
+is unchanged.
 
 ## providers.toml
 The deployment layer: `region`, `mode = "dev" | "production"` (default `dev`; `production` allows no

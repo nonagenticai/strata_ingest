@@ -722,9 +722,10 @@ fn config_takes_the_ocr_router_and_requires_its_vlm_engine() {
     e.insert("STRATA_INGEST_ROUTER_TEXT_API_KEY".into(), "k".into());
     e.insert("STRATA_INGEST_ROUTER_TEXT_MODEL".into(), "m".into());
     e.insert("STRATA_INGEST_OCR_ROUTER_TIEBREAK".into(), "vision".into());
+    // The measured table has no ambiguous band: `vision` is refused even with an engine.
     assert!(
         Config::from_map(&e).is_err(),
-        "vision needs a vision engine"
+        "vision is unavailable without an ambiguous band"
     );
     e.insert(
         "STRATA_INGEST_ROUTER_VISION_URL".into(),
@@ -732,8 +733,7 @@ fn config_takes_the_ocr_router_and_requires_its_vlm_engine() {
     );
     e.insert("STRATA_INGEST_ROUTER_VISION_API_KEY".into(), "k".into());
     e.insert("STRATA_INGEST_ROUTER_VISION_MODEL".into(), "vlm".into());
-    let cfg = Config::from_map(&e).expect("valid");
-    assert_eq!(cfg.router.unwrap().tiebreak, TieBreak::Vision);
+    assert!(Config::from_map(&e).is_err(), "vision stays refused");
     e.insert(
         "STRATA_INGEST_OCR_ROUTER_TIEBREAK".into(),
         "sometimes".into(),

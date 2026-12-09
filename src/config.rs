@@ -417,9 +417,9 @@ impl LicenceCfg {
     }
 }
 
-/// The OCR engine router's tie-breaker (`STRATA_INGEST_OCR_ROUTER_TIEBREAK`): `off` by default;
-/// `vision` asks a vision model one closed-set question about a sampled page of an ambiguous
-/// batch. `vision` without a configured vision engine is a startup error.
+/// The OCR engine router's tie-breaker (`STRATA_INGEST_OCR_ROUTER_TIEBREAK`): `off`. `vision`
+/// exists for a rule table with an ambiguous band; the measured table has none, so it is a
+/// startup error rather than a call that cannot change the decision.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TieBreak {
     #[default]
@@ -511,9 +511,13 @@ impl RouterCfg {
                 )));
             }
         };
-        if tiebreak == TieBreak::Vision && vision.is_none() {
+        if tiebreak == TieBreak::Vision {
+            // The measured table (docs/ocr-engine-routing.md) has no ambiguous band: the VLM
+            // wins every page class, so a tie-breaker has nothing to decide. Refuse the mode
+            // rather than run a call whose answer cannot change the outcome.
             return Err(config_err(
-                "STRATA_INGEST_OCR_ROUTER_TIEBREAK=vision needs STRATA_INGEST_ROUTER_VISION_URL"
+                "STRATA_INGEST_OCR_ROUTER_TIEBREAK=vision is not available: the measured rule \
+                 table has no ambiguous band (see docs/ocr-engine-routing.md)"
                     .to_string(),
             ));
         }

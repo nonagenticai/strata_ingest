@@ -13,7 +13,7 @@
 
 /// Identifies the rule table below. Bump it whenever a threshold or the order changes; recorded
 /// decisions name it, so a replay knows which table to use.
-pub const RULE_ID: &str = "ocr-router-v1";
+pub const RULE_ID: &str = "ocr-router-v2";
 
 /// A page's features: what Convert saw of it without OCR.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -109,13 +109,13 @@ pub fn route(f: &PageFeature) -> Decision {
     }
     if f.texts >= NO_ITEMS {
         return Decision {
-            engine: Engine::Text,
+            engine: Engine::Vlm,
             rule: "sparse_text",
-            ambiguous: true,
+            ambiguous: false,
         };
     }
     Decision {
-        engine: Engine::Text,
+        engine: Engine::Vlm,
         rule: "no_items",
         ambiguous: false,
     }
@@ -205,24 +205,18 @@ mod tests {
 
     #[test]
     fn the_band_is_exactly_between_the_two_thresholds() {
-        for n in NO_ITEMS..STRUCTURED_ITEMS {
+        // Measured 2026-12-09: the text engine ties on snippet recall but loses every heading and
+        // table row, at ~5x the latency. Nothing on the corpus justifies routing to it.
+        for n in 0..STRUCTURED_ITEMS {
             let d = route(&f(n, 0, 0));
-            assert_eq!(
-                (d.engine, d.rule),
-                (Engine::Text, "sparse_text"),
-                "texts={n}"
-            );
-            assert!(d.ambiguous, "texts={n} should be ambiguous");
+            let rule = if n >= NO_ITEMS {
+                "sparse_text"
+            } else {
+                "no_items"
+            };
+            assert_eq!((d.engine, d.rule), (Engine::Vlm, rule), "texts={n}");
+            assert!(!d.ambiguous, "texts={n}");
         }
-        assert!(!route(&f(NO_ITEMS - 1, 0, 0)).ambiguous);
-        assert!(!route(&f(STRUCTURED_ITEMS, 0, 0)).ambiguous);
-    }
-
-    #[test]
-    fn a_page_with_no_items_goes_to_the_text_engine_unambiguously() {
-        let d = route(&PageFeature::default());
-        assert_eq!((d.engine, d.rule), (Engine::Text, "no_items"));
-        assert!(!d.ambiguous);
     }
 
     #[test]
@@ -236,7 +230,7 @@ mod tests {
     #[test]
     fn the_rule_table_is_pinned() {
         // A change here must come with a RULE_ID bump and a new measurement table.
-        assert_eq!(RULE_ID, "ocr-router-v1");
+        assert_eq!(RULE_ID, "ocr-router-v2");
         assert_eq!(STRUCTURED_ITEMS, 12);
         assert_eq!(NO_ITEMS, 2);
         let table: Vec<(&str, Engine)> = [
@@ -256,10 +250,10 @@ mod tests {
         assert_eq!(
             table,
             vec![
-                ("no_items", Engine::Text),
-                ("no_items", Engine::Text),
-                ("sparse_text", Engine::Text),
-                ("sparse_text", Engine::Text),
+                ("no_items", Engine::Vlm),
+                ("no_items", Engine::Vlm),
+                ("sparse_text", Engine::Vlm),
+                ("sparse_text", Engine::Vlm),
                 ("structured", Engine::Vlm),
                 ("page_table", Engine::Vlm),
                 ("page_figure", Engine::Vlm),
