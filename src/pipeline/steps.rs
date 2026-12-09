@@ -816,27 +816,30 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         }
     };
     let page_count = pages.len();
-    // The OCR router's input, persisted beside `convert.json`: per page, the text Convert already
-    // read plus the layout docling reported without OCR. Written for every document (an image is
-    // one page with no stats), so a router step never has to reconstruct it.
-    let missing: Vec<usize> = docling_report
-        .get("missing_pages")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_u64)
-                .map(|p| p as usize)
-                .collect()
-        })
-        .unwrap_or_default();
-    let features = page_features(&pages, &page_stats, &missing);
-    put_json_artifact(
-        ctx,
-        step,
-        CONVERT_FEATURES_ARTIFACT,
-        &json!({ "pages": features }),
-    )
-    .await?;
+    // The OCR router's input, persisted beside `convert.json` only when a router is configured
+    // (the deployment leaves it off): per page, the text Convert already read plus the layout
+    // docling reported without OCR. Written for every document then (an image is one page with
+    // no stats), so a router step never has to reconstruct it.
+    if ctx.router.is_some() {
+        let missing: Vec<usize> = docling_report
+            .get("missing_pages")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|p| p as usize)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let features = page_features(&pages, &page_stats, &missing);
+        put_json_artifact(
+            ctx,
+            step,
+            CONVERT_FEATURES_ARTIFACT,
+            &json!({ "pages": features }),
+        )
+        .await?;
+    }
 
     let mut next: Vec<(StepKind, String, Value)> = Vec::new();
     let selected = if ocr_eligible {

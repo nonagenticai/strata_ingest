@@ -30,7 +30,6 @@ use common::{FAKE_KEY, FakeStorage, STORAGE_BUCKET, TestDb, docling_url, shared_
 use strata_ingest::config::{
     Config, Mode, ProviderCfg, ProvidersFile, Region, RouterCfg, Secret, TieBreak,
 };
-use strata_ingest::db::artifacts;
 use strata_ingest::db::jobs::{self, NewJob};
 use strata_ingest::db::steps::{ClaimedStep, StepKind};
 use strata_ingest::limits::Limits;
@@ -1353,7 +1352,6 @@ async fn upload_file(ctx: &Ctx, path: &std::path::Path, name: &str, options: Val
 
 /// One engine's result for one document.
 struct EngineRun {
-    job: Uuid,
     pages: Vec<String>,
     ms: u128,
     ocr_pages: usize,
@@ -1377,7 +1375,6 @@ async fn run_one(e: &Env, path: &std::path::Path, name: &str) -> EngineRun {
         })
         .sum();
     EngineRun {
-        job,
         pages: bundle_pages(&delivered(e, name).await),
         ms,
         ocr_pages,
@@ -1390,34 +1387,52 @@ fn found_in(text: &str, wanted: &[String]) -> usize {
     wanted.iter().filter(|w| t.contains(&norm(w))).count()
 }
 
-/// The router's per-page features as Convert wrote them.
-#[derive(serde::Deserialize, Default)]
-struct BenchFeatures {
-    #[serde(default)]
-    pages: Vec<BenchFeature>,
+/// How many wanted headings this markdown actually carries as markdown headings (`#`/`##`…), not
+/// merely as words in a paragraph. This is the structural signal a glyph-only engine loses.
+fn markdown_headings(md: &str) -> Vec<String> {
+    md.lines()
+        .filter_map(|l| {
+            let t = l.trim_start();
+            let rest = t.strip_prefix('#')?;
+            let rest = rest.trim_start_matches('#').trim();
+            (!rest.is_empty()).then(|| norm(rest))
+        })
+        .collect()
 }
 
-#[derive(serde::Deserialize, Default, Clone)]
-struct BenchFeature {
-    #[serde(default)]
-    chars: usize,
-    #[serde(default)]
-    texts: usize,
-    #[serde(default)]
-    tables: usize,
-    #[serde(default)]
-    pictures: usize,
-    #[serde(default)]
-    width: Option<f32>,
-    #[serde(default)]
-    height: Option<f32>,
-    #[serde(default)]
-    missing: bool,
+fn headings_found(md: &str, wanted: &[String]) -> usize {
+    let hs = markdown_headings(md);
+    wanted
+        .iter()
+        .filter(|w| {
+            let w = norm(w);
+            hs.iter().any(|h| h.contains(&w) || w.contains(h))
+        })
+        .count()
+}
+
+/// How many expected table rows sit on one markdown table row.
+fn table_rows_found(md: &str, rows: &[Vec<String>]) -> usize {
+    rows.iter()
+        .filter(|row| {
+            md.lines().any(|line| {
+                let line = line.trim();
+                if !line.starts_with('|') || line.matches('|').count() < 4 {
+                    return false;
+                }
+                let cells: Vec<String> = line.trim_matches('|').split('|').map(norm).collect();
+                row.iter().all(|w| {
+                    let w = norm(w);
+                    cells.iter().any(|c| *c == w || c.contains(&w))
+                })
+            })
+        })
+        .count()
 }
 
 /// The D measurement: both engines over the fixtures (+ `OCR_BENCH_SAMPLE_DIR` PDFs), scored per
-/// page on snippet recall and heading structure, then the rule table simulated over the same
-/// pages. Not part of CI. Run it with the deployed engines:
+/// page on snippet recall, markdown heading structure and table rows. Not part of CI. Run it with
+/// the deployed engines:
 ///
 /// ```text
 /// OCR_BENCH_VLM_URL=… OCR_BENCH_TEXT_URL=… OCR_BENCH_TEXT_KEY=… \
@@ -1425,7 +1440,7 @@ struct BenchFeature {
 /// ```
 ///
 /// It asserts nothing about quality — the numbers are the artefact for
-/// `docs/ocr-engine-routing.md`; the router row is the rule table scored against the same pages.
+/// `docs/ocr-engine-routing.md`.
 #[tokio::test]
 #[ignore]
 async fn ocr_engine_benchmark() {
@@ -1478,14 +1493,11 @@ async fn ocr_engine_benchmark() {
     }
 
     let x = expected();
-    // engine → (snippets found, snippets asked, headings found, headings asked)
-    let mut agg: HashMap<&str, (usize, usize, usize, usize)> = HashMap::new();
-    eprintln!(
-        "| doc | page | chars | texts | tables | pics | vlm snips | txt snips | vlm heads | \
-         txt heads | rule |"
-    );
-    eprintln!("|---|---|---|---|---|---|---|---|---|---|---|");
+    // engine → (snippets found, snippets asked, headings found, headings asked, rows found)
+    let mut agg: HashMap<&str, (usize, usize, usize, usize, usize)> = HashMap::new();
     let (mut vlm_ms, mut txt_ms, mut vlm_pages, mut txt_pages) = (0u128, 0u128, 0usize, 0usize);
+    eprintln!("| doc | page | engine | snippets | headings | table rows | chars |");
+    eprintln!("|---|---|---|---|---|---|---|");
     for path in &docs {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let vlm = run_one(&vlm_env, path, &name).await;
@@ -1494,82 +1506,48 @@ async fn ocr_engine_benchmark() {
         txt_ms += txt.ms;
         vlm_pages += vlm.ocr_pages;
         txt_pages += txt.ocr_pages;
-        // Convert is engine-independent: the VLM run's artifact is the feature table.
-        let feats: BenchFeatures =
-            match artifacts::get(&vlm_env.db.pool, vlm.job, "convert/features.json").await {
-                Ok(Some(b)) => serde_json::from_str(&b).unwrap_or_default(),
-                _ => BenchFeatures::default(),
-            };
-        for (page, vtext) in vlm.pages.iter().enumerate() {
+        for page in 0..vlm.pages.len() {
             let want: &[String] = if page < 3 { x.page(page + 1) } else { &[] };
             let heads: &[String] = if page < 3 { x.headings(page + 1) } else { &[] };
-            let f = feats.pages.get(page).cloned().unwrap_or_default();
-            let d = strata_ingest::pipeline::router::route(
-                &strata_ingest::pipeline::router::PageFeature {
-                    chars: f.chars,
-                    texts: f.texts,
-                    tables: f.tables,
-                    pictures: f.pictures,
-                    width: f.width,
-                    height: f.height,
-                    missing: f.missing,
-                },
-            );
-            let vs = found_in(vtext, want);
-            let ts = txt.pages.get(page).map(|p| found_in(p, want)).unwrap_or(0);
-            let vh = found_in(vtext, heads);
-            let th = txt.pages.get(page).map(|p| found_in(p, heads)).unwrap_or(0);
-            eprintln!(
-                "| {name} | {} | {} | {} | {} | {} | {vs}/{} | {ts}/{} | {vh}/{} | {th}/{} | {} |",
-                page + 1,
-                f.chars,
-                f.texts,
-                f.tables,
-                f.pictures,
-                want.len(),
-                want.len(),
-                heads.len(),
-                heads.len(),
-                d.rule,
-            );
-            for (engine, snips, hs) in [("docling-vlm", vs, vh), ("text", ts, th)] {
+            let rows: &[Vec<String>] = if page == 1 { &x.table.rows } else { &[] };
+            for (engine, md) in [
+                ("docling-vlm", &vlm.pages[page]),
+                ("text", &txt.pages.get(page).cloned().unwrap_or_default()),
+            ] {
+                let s = found_in(md, want);
+                let h = headings_found(md, heads);
+                let r = table_rows_found(md, rows);
                 let a = agg.entry(engine).or_default();
-                a.0 += snips;
+                a.0 += s;
                 a.1 += want.len();
-                a.2 += hs;
+                a.2 += h;
                 a.3 += heads.len();
+                a.4 += r;
+                eprintln!(
+                    "| {name} | {} | {engine} | {s}/{} | {h}/{} | {r}/{} | {} |",
+                    page + 1,
+                    want.len(),
+                    heads.len(),
+                    rows.len(),
+                    md.len()
+                );
             }
-            let (snips, hs) = match d.engine {
-                strata_ingest::pipeline::router::Engine::Vlm => (vs, vh),
-                strata_ingest::pipeline::router::Engine::Text => (ts, th),
-            };
-            let a = agg.entry("router").or_default();
-            a.0 += snips;
-            a.1 += want.len();
-            a.2 += hs;
-            a.3 += heads.len();
         }
     }
     let rate = |found: usize, asked: usize| found as f64 / asked.max(1) as f64;
     eprintln!();
-    eprintln!("| engine | snippet recall | heading recall | latency |");
-    eprintln!("|---|---|---|---|");
+    eprintln!("| engine | snippet recall | heading recall | table rows | latency |");
+    eprintln!("|---|---|---|---|---|");
     for (engine, ms, pages) in [
         ("docling-vlm", vlm_ms, vlm_pages),
         ("text", txt_ms, txt_pages),
     ] {
-        let (s, st, h, ht) = agg[engine];
+        let (s, st, h, ht, r) = agg[engine];
         eprintln!(
-            "| {engine} | {s}/{st} = {:.3} | {h}/{ht} = {:.3} | {} ms/page |",
+            "| {engine} | {s}/{st} = {:.3} | {h}/{ht} = {:.3} | {r} | {} ms/page |",
             rate(s, st),
             rate(h, ht),
             ms / pages.max(1) as u128
         );
     }
-    let (s, st, h, ht) = agg["router"];
-    eprintln!(
-        "| router (rule table) | {s}/{st} = {:.3} | {h}/{ht} = {:.3} | mixed |",
-        rate(s, st),
-        rate(h, ht)
-    );
 }

@@ -440,7 +440,7 @@ engine is configured, Convert enqueues each batch of ≤ 8 contiguous pages as o
 
 The step routes every page with a pure table (`src/pipeline/router.rs`, `ocr-router-v2`) over the features Convert
 already read without OCR — the page's non-whitespace characters and docling's body text/table/picture counts and
-page box, persisted per job to the artefact `convert/features.json`. **Measured 2026-12-09, every page class goes to
+page box, persisted to the artefact `convert/features.json` only when the router is configured. **Measured 2026-12-09, every page class goes to
 the VLM**: the text engine tied snippet recall and lost every heading and table row at ~5× the latency, so it is
 reachable only as the degradation target, not as a routing choice (`docs/ocr-engine-routing.md`). Contiguous
 same-engine pages run as one call each, so a batch can still run on both engines. Every decision is recorded in the
