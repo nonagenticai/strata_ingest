@@ -189,7 +189,7 @@ impl Limits {
     /// timeout. Each request stays capped, so this only bounds how many windows may be walked.
     pub fn convert_deadline(&self) -> std::time::Duration {
         let windows = (u64::from(self.max_pdf_pages) + 1)
-            .div_ceil(u64::try_from(self.convert_pages_per_window.max(1)).unwrap_or(1));
+            .div_ceil(u64::from(self.convert_pages_per_window.max(1)));
         let secs = windows
             .saturating_mul(crate::infra::docling::TIMEOUT_S)
             .saturating_add(STEP_DEADLINE_DEFAULT_S)
