@@ -1253,7 +1253,7 @@ async fn router_runs_the_engine_it_recorded_for_each_page() {
     let out = step_output(&e.db.pool, job, StepKind::OcrPages).await;
     assert_eq!(out["engine"], "router");
     let routing = &out["routing"];
-    assert_eq!(routing["rule_id"], "ocr-router-v1");
+    assert_eq!(routing["rule_id"], "ocr-router-v2");
     let pages = routing["pages"].as_object().expect("per-page decisions");
     assert_eq!(pages.len(), 3, "{routing}");
     assert_eq!(out["written"], 3);
@@ -1288,13 +1288,14 @@ async fn router_runs_the_engine_it_recorded_for_each_page() {
 }
 
 /// A routed engine that is unreachable never fails the job: the other engine runs and the
-/// recorded decisions name it.
+/// recorded decisions name it. Here the VLM host is unreachable, so every page falls to the text
+/// engine — the router's only remaining job in the measured table.
 #[tokio::test]
 async fn router_falls_back_to_the_other_engine_when_one_is_unreachable() {
     let _lane = DOCLING_LANE.lock().await;
-    let (vlm, vlm_calls) = docling_vlm_range_mock().await;
-    // Nothing listens on `UNUSED_URL`: every text call is a transport failure (Retryable).
-    let e = env_with_router(Providers::default(), &vlm, UNUSED_URL, None, TieBreak::Off).await;
+    let (text, text_state) = mock_ocr().await;
+    // Nothing listens on `UNUSED_URL`: the VLM call is a transport failure (Retryable).
+    let e = env_with_router(Providers::default(), UNUSED_URL, &text, None, TieBreak::Off).await;
     let job = upload(&e.ctx, "scanned.pdf", options("auto", false)).await;
     let statuses = run_jobs(&e.ctx, &[job], default_runner()).await;
     assert_eq!(statuses[0].0, "completed", "{statuses:?}");
@@ -1303,13 +1304,19 @@ async fn router_falls_back_to_the_other_engine_when_one_is_unreachable() {
     assert_eq!(out["written"], 3);
     for d in out["routing"]["pages"].as_object().expect("pages").values() {
         assert_eq!(
-            d["engine"], "docling-vlm",
+            d["engine"], "text",
             "the record must name the engine that ran"
+        );
+        assert!(
+            d["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("engine_unavailable:")),
+            "{d}"
         );
     }
     assert!(
-        !vlm_calls.lock().await.is_empty(),
-        "the VLM must have covered every page"
+        text_state.calls.lock().await.values().any(|&n| n >= 1),
+        "the text engine must have run every page"
     );
 }
 
