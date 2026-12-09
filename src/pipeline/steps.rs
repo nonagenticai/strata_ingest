@@ -603,24 +603,72 @@ async fn convert_pdf_windows(
         }
         missing.extend(r.missing_pages.iter().copied());
         page_stats.extend(r.pages.iter().copied());
-        if !r.markdown.is_empty() {
-            if !markdown.is_empty() {
+        let requested = last - first + 1;
+        let got = u32::try_from(r.page_count).unwrap_or(u32::MAX);
+        // A `partial_success` whose page count is short of the requested window means docling
+        // shrank the range: the window's leading and/or trailing pages failed. Keep the document
+        // exactly one segment per requested page (a blank page for each failure) and keep walking
+        // from the end of the REQUESTED window — otherwise the failure silently truncates the
+        // document and every later page is never requested.
+        let (lead, tail) = if r.status == "partial_success" && got < requested {
+            let reported_first = r
+                .pages
+                .iter()
+                .map(|(p, _)| *p as u32 + 1)
+                .min()
+                .unwrap_or(first);
+            let reported_last = r
+                .pages
+                .iter()
+                .map(|(p, _)| *p as u32 + 1)
+                .max()
+                .unwrap_or(last);
+            (
+                reported_first.saturating_sub(first),
+                last.saturating_sub(reported_last),
+            )
+        } else {
+            (0, 0)
+        };
+        let mut any = !markdown.is_empty();
+        let mut append = |block: &str| {
+            if any {
                 markdown.push_str(&format!("\n\n{PAGE_BREAK}\n\n"));
             }
-            markdown.push_str(&r.markdown);
+            markdown.push_str(block);
+            any = true;
+        };
+        for p in first..first + lead {
+            append("");
+            missing.push(p as usize);
+        }
+        if !r.markdown.is_empty() {
+            append(&r.markdown);
+        }
+        for p in last.saturating_sub(tail) + 1..=last {
+            append("");
+            missing.push(p as usize);
         }
         if r.page_count == 0 {
             // A window past the document's last page (no markdown), or a docling answer without
             // page keys — the latter is taken as this window's pages, and the walk stops.
             break;
         }
-        let got = u32::try_from(r.page_count).unwrap_or(u32::MAX);
+        if lead > 0 || tail > 0 {
+            if last >= max {
+                break; // the limit is reached
+            }
+            first = last + 1; // a damaged window must not end the walk
+            continue;
+        }
         let last_page = first.saturating_add(got.saturating_sub(1));
-        if last_page >= max || got < last - first + 1 {
+        if last_page >= max || got < requested {
             break; // the limit is reached, or the document ended inside this window
         }
         first = last_page + 1;
     }
+    missing.sort_unstable();
+    missing.dedup();
     if markdown.trim().is_empty() {
         return Err(err(
             ErrorClass::InvalidRequest,
@@ -1766,12 +1814,21 @@ async fn ocr_with_docling(
         vlm_preset: None,
         include_page_images: false,
     };
-    let vlm = input
-        .engine
-        .as_str()
-        .eq("docling-vlm")
-        .then_some(ctx.docling_vlm.as_ref())
-        .flatten();
+    let wants_vlm = input.engine.as_str() == "docling-vlm";
+    let vlm = wants_vlm.then_some(ctx.docling_vlm.as_ref()).flatten();
+    // A step planned as `docling-vlm` whose VLM client is gone (a rolling deploy, or a config
+    // change between Convert and OcrPages) must NOT quietly run easyocr in the sidecar: that is
+    // the fallback #26 removed, and it OOM-kills the container that serves Convert for every job.
+    // Retryable, so the next pod carrying the VLM config can finish it.
+    if wants_vlm && vlm.is_none() {
+        return Err(err(
+            ErrorClass::Retryable,
+            "convert_unavailable",
+            "this OcrPages step was planned for the VLM docling-serve, but no \
+             STRATA_INGEST_DOCLING_VLM_URL is configured on this pod; it is not re-run on the \
+             in-pod sidecar",
+        ));
+    }
     let mut out = StepOutput {
         provider: Some(
             if vlm.is_some() {

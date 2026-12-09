@@ -1354,7 +1354,8 @@ async fn upload_file(ctx: &Ctx, path: &std::path::Path, name: &str, options: Val
 struct EngineRun {
     pages: Vec<String>,
     ms: u128,
-    ocr_pages: usize,
+    /// The 0-based pages the OcrPages step actually OCR'd (the only pages this engine produced).
+    ocr_pages: Vec<u32>,
 }
 
 async fn run_one(e: &Env, path: &std::path::Path, name: &str) -> EngineRun {
@@ -1363,17 +1364,23 @@ async fn run_one(e: &Env, path: &std::path::Path, name: &str) -> EngineRun {
     let statuses = run_jobs(&e.ctx, &[job], default_runner()).await;
     let ms = t0.elapsed().as_millis();
     assert_eq!(statuses[0].0, "completed", "{name}: {statuses:?}");
-    let ocr_pages: usize = steps_of(&e.db.pool, job)
+    let mut ocr_pages: Vec<u32> = steps_of(&e.db.pool, job)
         .await
         .into_iter()
         .filter(|s| s.0 == StepKind::OcrPages.as_str())
-        .map(|s| {
+        .flat_map(|s| {
             s.4.as_ref()
                 .and_then(|o| o["pages"].as_array())
-                .map(|a| a.len())
-                .unwrap_or(0)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|p| p as u32)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
         })
-        .sum();
+        .collect();
+    ocr_pages.sort_unstable();
     EngineRun {
         pages: bundle_pages(&delivered(e, name).await),
         ms,
@@ -1406,7 +1413,7 @@ fn headings_found(md: &str, wanted: &[String]) -> usize {
         .iter()
         .filter(|w| {
             let w = norm(w);
-            hs.iter().any(|h| h.contains(&w) || w.contains(h))
+            hs.iter().any(|h| h.contains(&w))
         })
         .count()
 }
@@ -1493,6 +1500,9 @@ async fn ocr_engine_benchmark() {
     }
 
     let x = expected();
+    // Only the fixtures have ground truth. A sample document is measured for latency and OCR'd
+    // volume, never scored against `scanned.pdf`'s snippets.
+    let fixtures = ["scanned.pdf", "mixed.pdf", "alternating.pdf"];
     // engine → (snippets found, snippets asked, headings found, headings asked, rows found)
     let mut agg: HashMap<&str, (usize, usize, usize, usize, usize)> = HashMap::new();
     let (mut vlm_ms, mut txt_ms, mut vlm_pages, mut txt_pages) = (0u128, 0u128, 0usize, 0usize);
@@ -1504,15 +1514,34 @@ async fn ocr_engine_benchmark() {
         let txt = run_one(&text_env, path, &name).await;
         vlm_ms += vlm.ms;
         txt_ms += txt.ms;
-        vlm_pages += vlm.ocr_pages;
-        txt_pages += txt.ocr_pages;
-        for (page, vtext) in vlm.pages.iter().enumerate() {
-            let want: &[String] = if page < 3 { x.page(page + 1) } else { &[] };
-            let heads: &[String] = if page < 3 { x.headings(page + 1) } else { &[] };
-            let rows: &[Vec<String>] = if page == 1 { &x.table.rows } else { &[] };
+        vlm_pages += vlm.ocr_pages.len();
+        txt_pages += txt.ocr_pages.len();
+        if vlm.ocr_pages != txt.ocr_pages {
+            eprintln!(
+                "!! {name}: the engines OCR'd different pages: vlm {:?} text {:?}",
+                vlm.ocr_pages, txt.ocr_pages
+            );
+        }
+        let scored = fixtures.contains(&name.as_str());
+        for &page in &vlm.ocr_pages {
+            let want: &[String] = if scored {
+                x.page(page as usize + 1)
+            } else {
+                &[]
+            };
+            let heads: &[String] = if scored {
+                x.headings(page as usize + 1)
+            } else {
+                &[]
+            };
+            let rows: &[Vec<String>] = if scored && page == 1 {
+                &x.table.rows
+            } else {
+                &[]
+            };
             for (engine, md) in [
-                ("docling-vlm", vtext),
-                ("text", &txt.pages.get(page).cloned().unwrap_or_default()),
+                ("docling-vlm", &vlm.pages[page as usize]),
+                ("text", &txt.pages[page as usize]),
             ] {
                 let s = found_in(md, want);
                 let h = headings_found(md, heads);
@@ -1523,13 +1552,13 @@ async fn ocr_engine_benchmark() {
                 a.2 += h;
                 a.3 += heads.len();
                 a.4 += r;
+                let chars = md.chars().filter(|c| !c.is_whitespace()).count();
                 eprintln!(
-                    "| {name} | {} | {engine} | {s}/{} | {h}/{} | {r}/{} | {} |",
+                    "| {name} | {} | {engine} | {s}/{} | {h}/{} | {r}/{} | {chars} |",
                     page + 1,
                     want.len(),
                     heads.len(),
-                    rows.len(),
-                    md.len()
+                    rows.len()
                 );
             }
         }
