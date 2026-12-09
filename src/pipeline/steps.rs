@@ -29,15 +29,15 @@ use super::triage::{
     OCR_PAGES_PER_STEP, OcrMode, batch_key, low_text_pages, ocr_batches, split_pages,
 };
 use super::{
-    BUNDLE_ARTIFACT, CONVERT_ARTIFACT, Ctx, audio_key, figure_key, ocr_artifact, original_key,
-    transcript_artifact,
+    BUNDLE_ARTIFACT, CONVERT_ARTIFACT, CONVERT_FEATURES_ARTIFACT, Ctx, audio_key, figure_key,
+    ocr_artifact, original_key, transcript_artifact,
 };
 use crate::db::artifacts;
 use crate::db::assets::{self, AssetKind, NewAsset};
 use crate::db::jobs::{self, Job};
 use crate::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
-use crate::infra::docling::{DoclingOpts, PAGE_BREAK};
+use crate::infra::docling::{DoclingOpts, PAGE_BREAK, PageStat};
 use crate::infra::storage::{ScanVerdict, StorageError};
 use crate::infra::strata::Origin;
 use crate::infra::webscraper::ScrapeOpts;
@@ -567,7 +567,7 @@ async fn convert_pdf_windows(
     original: bytes::Bytes,
     filename: &str,
     limits: &Limits,
-) -> Result<(String, Value), StepError> {
+) -> Result<(String, Value, Vec<(usize, PageStat)>), StepError> {
     let max = limits.max_pdf_pages.saturating_add(1);
     let width = limits.convert_pages_per_window.max(1);
     let mut first: u32 = 1;
@@ -575,6 +575,7 @@ async fn convert_pdf_windows(
     let mut status = "success".to_string();
     let mut errors: Vec<String> = Vec::new();
     let mut missing: Vec<usize> = Vec::new();
+    let mut page_stats: Vec<(usize, PageStat)> = Vec::new();
     let mut windows = 0usize;
     loop {
         let last = first.saturating_add(width - 1).min(max);
@@ -601,6 +602,7 @@ async fn convert_pdf_windows(
             errors.push(format!("p{first}-{last}: {e}"));
         }
         missing.extend(r.missing_pages.iter().copied());
+        page_stats.extend(r.pages.iter().copied());
         if !r.markdown.is_empty() {
             if !markdown.is_empty() {
                 markdown.push_str(&format!("\n\n{PAGE_BREAK}\n\n"));
@@ -634,6 +636,7 @@ async fn convert_pdf_windows(
             "missing_pages": missing,
             "windows": windows,
         }),
+        page_stats,
     ))
 }
 
@@ -687,6 +690,8 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let original_len = original.len() as u64;
 
     let mut docling_report = Value::Null;
+    // Per-page layout features from Convert's no-OCR pass (the OCR router's input).
+    let mut page_stats: Vec<(usize, PageStat)> = Vec::new();
     // (asset id, blob key, mime) of every image to caption.
     let mut to_caption: Vec<(uuid::Uuid, String, String)> = Vec::new();
     let mut dropped = figures::Dropped::default();
@@ -717,9 +722,10 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                     let markdown = if *d == Detected::Pdf {
                         // Windows of `convert_pages_per_window` pages, never the whole book in
                         // one request: docling's memory grows with the pages it converts.
-                        let (md, report) =
+                        let (md, report, stats) =
                             convert_pdf_windows(ctx, original.clone(), filename, limits).await?;
                         docling_report = report;
+                        page_stats = stats;
                         md
                     } else {
                         let r = ctx
@@ -740,6 +746,7 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                         docling_report = json!({
                             "status": r.status, "errors": r.errors, "missing_pages": r.missing_pages,
                         });
+                        page_stats = r.pages;
                         r.markdown
                     };
                     (markdown, true)
@@ -809,6 +816,27 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         }
     };
     let page_count = pages.len();
+    // The OCR router's input, persisted beside `convert.json`: per page, the text Convert already
+    // read plus the layout docling reported without OCR. Written for every document (an image is
+    // one page with no stats), so a router step never has to reconstruct it.
+    let missing: Vec<usize> = docling_report
+        .get("missing_pages")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_u64)
+                .map(|p| p as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    let features = page_features(&pages, &page_stats, &missing);
+    put_json_artifact(
+        ctx,
+        step,
+        CONVERT_FEATURES_ARTIFACT,
+        &json!({ "pages": features }),
+    )
+    .await?;
 
     let mut next: Vec<(StepKind, String, Value)> = Vec::new();
     let selected = if ocr_eligible {
@@ -816,20 +844,36 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     } else {
         vec![]
     };
-    // An original over the provider input cap goes to the docling-cpu path instead.
+    // An original over the provider input cap is not sent to an OCR provider.
     let over_cap = original_len > limits.max_ocr_input_bytes;
-    // The job's provider (its store's, an ancestor's or its tenant's registration, else the dev
-    // default) decides the path.
-    let has_ocr = !selected.is_empty()
-        && ctx
-            .providers
+    // The job's OCR provider: its store's, an ancestor's or its tenant's registration — those win
+    // outright — else the deployment default.
+    let provider = if selected.is_empty() {
+        None
+    } else {
+        ctx.providers
             .ocr(step.tenant, Some(step.job_id))
             .await
             .map_err(resolve_err)?
-            .is_some();
+    };
+    let registered = provider
+        .as_ref()
+        .is_some_and(|p| p.source != crate::providers::registry::Source::Default);
+    let has_ocr = provider.is_some();
     let ocr_reason = (has_ocr && over_cap).then_some("ocr_input_too_large");
     let ocr_engine = if selected.is_empty() {
         None
+    } else if ctx.router.is_some() && !registered {
+        // The router picks per page inside the step; the batch keeps its ≤8-page shape and the
+        // step splits it into contiguous per-engine runs at execution time.
+        for batch in ocr_batches(&selected, OCR_PAGES_PER_STEP) {
+            next.push((
+                StepKind::OcrPages,
+                format!("rt-{}", batch_key(&batch)),
+                json!({ "pages": batch, "engine": "router", "mime": detected.mime() }),
+            ));
+        }
+        Some("router")
     } else if has_ocr && !over_cap {
         for batch in ocr_batches(&selected, OCR_PAGES_PER_STEP) {
             next.push((
@@ -923,6 +967,28 @@ async fn convert(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         })),
         next,
     ))
+}
+
+/// Per-page rows of `convert/features.json`, the OCR router's input. `stats` are keyed by 0-based
+/// page index in the document; `missing` is 1-based as docling reports it.
+fn page_features(pages: &[String], stats: &[(usize, PageStat)], missing: &[usize]) -> Vec<Value> {
+    let mut by_page: std::collections::HashMap<usize, PageStat> = stats.iter().copied().collect();
+    pages
+        .iter()
+        .enumerate()
+        .map(|(i, md)| {
+            let s = by_page.remove(&i).unwrap_or_default();
+            json!({
+                "chars": super::triage::text_chars(md),
+                "texts": s.texts,
+                "tables": s.tables,
+                "pictures": s.pictures,
+                "width": s.width,
+                "height": s.height,
+                "missing": missing.contains(&(i + 1)),
+            })
+        })
+        .collect()
 }
 
 /// Page index of every figure placeholder in `pages`, in one pass over the text.
@@ -1129,6 +1195,7 @@ async fn ocr_pages(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let (pages, mut out) = match input.engine.as_str() {
         "provider" => ocr_with_provider(ctx, step, &input, &key).await?,
         "docling-cpu" | "docling-vlm" => ocr_with_docling(ctx, step, &input, &key).await?,
+        "router" => ocr_with_router(ctx, step, &input, &key).await?,
         other => {
             return Err(err(
                 ErrorClass::InvalidRequest,
@@ -1144,9 +1211,16 @@ async fn ocr_pages(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         .map(|(i, md)| (i.to_string(), Value::String(md)))
         .collect();
     put_json_artifact(ctx, step, &okey, &Value::Object(doc)).await?;
-    out.output = json!({
+    // An engine that records its own decision (the router) leaves it in `out.output`; it becomes
+    // the step output's `routing` object. Every other engine leaves it null.
+    let routing = std::mem::take(&mut out.output);
+    let mut output = json!({
         "ocr_key": okey, "engine": input.engine, "pages": input.pages, "written": written,
     });
+    if !routing.is_null() {
+        output["routing"] = routing;
+    }
+    out.output = output;
     Ok((out, vec![]))
 }
 
@@ -1229,6 +1303,416 @@ async fn ocr_with_provider(
     Ok((got, metered(&pcfg, result.usage)))
 }
 
+/// One page's final routing decision: the engine that will run it and why.
+struct Plan {
+    page: u32,
+    engine: crate::pipeline::router::Engine,
+    reason: String,
+}
+
+/// `convert/features.json`, written by Convert: the router's per-page features.
+#[derive(Debug, Default, Deserialize)]
+struct FeaturesDoc {
+    #[serde(default)]
+    pages: Vec<FeatureRow>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct FeatureRow {
+    #[serde(default)]
+    chars: usize,
+    #[serde(default)]
+    texts: usize,
+    #[serde(default)]
+    tables: usize,
+    #[serde(default)]
+    pictures: usize,
+    #[serde(default)]
+    width: Option<f32>,
+    #[serde(default)]
+    height: Option<f32>,
+    #[serde(default)]
+    missing: bool,
+}
+
+/// `engine: router`: the per-page choice. Convert's features decide each page
+/// ([`super::router::route`]); contiguous same-engine pages run as one call each. A tenant
+/// registration never reaches this step (Convert sends those to `engine: provider`), and the
+/// in-pod sidecar is never a fallback (it cannot fit easyocr, measured 2026-12-09): a routed
+/// engine that fails Retryable is replaced by the *other router engine*, and the substitution is
+/// recorded. The step output carries `routing = {rule_id, pages, runs, tiebreak}`.
+async fn ocr_with_router(
+    ctx: &Ctx,
+    step: &ClaimedStep,
+    input: &OcrStep,
+    key: &str,
+) -> Result<(std::collections::BTreeMap<u32, String>, StepOutput), StepError> {
+    use super::router::{self, Decision, Engine};
+
+    let Some(engines) = ctx.router.as_ref() else {
+        return Err(router_unavailable(
+            "the OCR engine router is not configured",
+        ));
+    };
+    let job = load_job(ctx, step).await?;
+    let expected = job
+        .meta
+        .get("pages")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            err(
+                ErrorClass::InvalidRequest,
+                "invalid_input",
+                "the job has no page count from Convert (meta.pages)",
+            )
+        })?;
+    let features: FeaturesDoc = read_json(ctx, step, CONVERT_FEATURES_ARTIFACT).await?;
+    if features.pages.len() as u64 != expected {
+        return Err(err(
+            ErrorClass::InvalidRequest,
+            "invalid_input",
+            format!(
+                "the OCR router needs Convert's per-page features: {} rows for {expected} pages",
+                features.pages.len()
+            ),
+        ));
+    }
+    let bytes = ctx
+        .storage
+        .get_bytes(key, ctx.cfg.limits.max_upload_bytes)
+        .await
+        .map_err(|e| e.step_error(key))?;
+    let over_cap = bytes.len() as u64 > ctx.cfg.limits.max_ocr_input_bytes;
+    let is_image = input.mime.starts_with("image/");
+
+    // 1. The rule table, per page. An image is one picture: no text layer to weigh.
+    let mut plans: Vec<Plan> = input
+        .pages
+        .iter()
+        .map(|&page| {
+            let d = if is_image {
+                Decision {
+                    engine: Engine::Vlm,
+                    rule: "image",
+                    ambiguous: false,
+                }
+            } else {
+                let f = features
+                    .pages
+                    .get(page as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                router::route(&router::PageFeature {
+                    chars: f.chars,
+                    texts: f.texts,
+                    tables: f.tables,
+                    pictures: f.pictures,
+                    width: f.width,
+                    height: f.height,
+                    missing: f.missing,
+                })
+            };
+            if over_cap && d.engine == Engine::Text {
+                Plan {
+                    page,
+                    engine: Engine::Vlm,
+                    reason: "text_input_too_large".to_string(),
+                }
+            } else {
+                Plan {
+                    page,
+                    engine: d.engine,
+                    reason: d.rule.to_string(),
+                }
+            }
+        })
+        .collect();
+    plans.sort_by_key(|p| p.page);
+
+    // 2. The tie-breaker: one sampled page for the whole batch, and only inside the band.
+    let mut tiebreak = Value::Null;
+    if engines.tiebreak == crate::config::TieBreak::Vision {
+        if let Some(sample) = plans
+            .iter()
+            .find(|p| p.reason == "sparse_text")
+            .map(|p| p.page)
+        {
+            match tiebreak_batch(ctx, engines, &bytes, &input.mime, sample).await {
+                Ok(Some(t)) => {
+                    if let Some(engine) = t.engine {
+                        for plan in plans.iter_mut().filter(|p| p.reason == "sparse_text") {
+                            plan.engine = engine;
+                            plan.reason = "tiebreak".to_string();
+                        }
+                    }
+                    tiebreak = json!({
+                        "sampled_page": sample, "label": t.label,
+                        "engine": t.engine.map(Engine::as_str),
+                    });
+                }
+                Ok(None) => tiebreak = json!({ "skipped": "breaker_open" }),
+                Err(e) => {
+                    tracing::warn!(
+                        job = %step.job_id, error = %e.message,
+                        "OCR tie-breaker failed; the rule table stands"
+                    );
+                    tiebreak = json!({ "skipped": "error", "class": e.class.as_str() });
+                }
+            }
+        }
+    }
+
+    // 3. One call per contiguous same-engine run.
+    let engine_of: Vec<(u32, Engine)> = plans.iter().map(|p| (p.page, p.engine)).collect();
+    let runs = router::runs(&engine_of);
+    let filename = ocr_filename(&input.mime);
+    let mut pages_out: std::collections::BTreeMap<u32, String> = std::collections::BTreeMap::new();
+    let mut recorded: Vec<Value> = Vec::new();
+    for run in &runs {
+        let mut engine = run.engine;
+        let mut outcome = match engine {
+            Engine::Vlm => router_vlm_run(ctx, &bytes, filename, &run.pages, expected).await,
+            Engine::Text => {
+                router_text_run(ctx, step, engines, &bytes, &input.mime, &run.pages).await
+            }
+        };
+        if let Err(e) = &outcome {
+            if e.class == ErrorClass::Retryable {
+                let other = match engine {
+                    Engine::Vlm => Engine::Text,
+                    Engine::Text => Engine::Vlm,
+                };
+                let retry = match other {
+                    Engine::Vlm => {
+                        router_vlm_run(ctx, &bytes, filename, &run.pages, expected).await
+                    }
+                    Engine::Text => {
+                        router_text_run(ctx, step, engines, &bytes, &input.mime, &run.pages).await
+                    }
+                };
+                if let Ok(pages) = retry {
+                    tracing::warn!(
+                        job = %step.job_id, from = engine.as_str(), to = other.as_str(),
+                        error = %e.message, "a routed OCR engine was unavailable; the other ran"
+                    );
+                    engine = other;
+                    // The record must name the engine that actually ran, never the one that did
+                    // not: rewrite those pages' decisions and say why.
+                    for plan in plans.iter_mut().filter(|p| run.pages.contains(&p.page)) {
+                        plan.engine = other;
+                        plan.reason = format!("engine_unavailable:{}", e.class.as_str());
+                    }
+                    outcome = Ok(pages);
+                }
+            }
+        }
+        let pages = outcome?;
+        let provider = match engine {
+            Engine::Vlm => "docling-vlm",
+            Engine::Text => engines.text.dialect.as_str(),
+        };
+        recorded.push(json!({
+            "engine": engine.as_str(),
+            "pages": run.pages,
+            "provider": provider,
+            "model": match engine {
+                Engine::Vlm => ctx.cfg.docling_vlm_preset.as_str(),
+                Engine::Text => engines.text.model.as_str(),
+            },
+        }));
+        pages_out.extend(pages);
+    }
+
+    // 4. The record. `provider`/`model` name the single engine that ran, and are null when the
+    // batch really did run on two (the `runs` array carries the truth).
+    let mut out = StepOutput::default();
+    if recorded.len() == 1 {
+        out.provider = recorded[0]["provider"].as_str().map(str::to_string);
+        out.model = recorded[0]["model"].as_str().map(str::to_string);
+    }
+    out.output = json!({
+        "rule_id": router::RULE_ID,
+        "pages": plans.iter().map(|p| (p.page.to_string(), json!({
+            "engine": p.engine.as_str(), "reason": p.reason,
+        }))).collect::<Map<String, Value>>(),
+        "runs": recorded,
+        "tiebreak": tiebreak,
+    });
+    Ok((pages_out, out))
+}
+
+/// Runs pages on the VLM docling-serve (`pipeline = vlm`, its preset). Mirrors the page checks of
+/// `ocr_with_docling` — a count that does not match the requested window fails
+/// `ocr_page_mismatch` rather than mis-assigning pages.
+async fn router_vlm_run(
+    ctx: &Ctx,
+    bytes: &bytes::Bytes,
+    filename: &str,
+    pages: &[u32],
+    expected: u64,
+) -> Result<std::collections::BTreeMap<u32, String>, StepError> {
+    let Some(client) = ctx.docling_vlm.as_ref() else {
+        return Err(router_unavailable(
+            "the VLM docling-serve is not configured",
+        ));
+    };
+    let first = *pages.first().expect("a run has pages");
+    let last = *pages.last().expect("a run has pages");
+    let _slot = ctx.heavy_slot().await;
+    let r = client
+        .convert(
+            bytes.clone(),
+            filename,
+            DoclingOpts {
+                do_ocr: true,
+                force_ocr: true,
+                ocr_engine: ctx.cfg.limits.docling_ocr_engine.clone(),
+                page_range: Some((first + 1, last + 1)),
+                embed_images: false,
+                pipeline: Some("vlm"),
+                vlm_preset: Some(ctx.cfg.docling_vlm_preset.clone()),
+                include_page_images: false,
+            },
+        )
+        .await?;
+    if r.page_count == 0 && r.markdown.trim().is_empty() {
+        return Ok(Default::default());
+    }
+    let raw = split_pages(&r.markdown);
+    let want = (last - first + 1) as usize;
+    if raw.len() != want {
+        return Err(err(
+            ErrorClass::InvalidRequest,
+            "ocr_page_mismatch",
+            format!(
+                "docling OCR returned {} pages for a window of {want}; Convert saw {expected} \
+                 (requested {pages:?})",
+                raw.len(),
+            ),
+        ));
+    }
+    Ok(pages
+        .iter()
+        .map(|&p| {
+            let text = extract_figures(&raw[(p - first) as usize], u64::MAX, 0, |_| {
+                uuid::Uuid::nil()
+            });
+            (p, strip_image_placeholders(&text.markdown))
+        })
+        .collect())
+}
+
+/// Runs pages on the router's text engine (Mistral `/ocr`, whole original + page subset). Local
+/// GPU, so no metering event. A page the engine did not answer fails `ocr_missing_page`.
+async fn router_text_run(
+    ctx: &Ctx,
+    step: &ClaimedStep,
+    router: &crate::pipeline::Router,
+    bytes: &bytes::Bytes,
+    mime: &str,
+    pages: &[u32],
+) -> Result<std::collections::BTreeMap<u32, String>, StepError> {
+    let (_permit, client) = router.text.client.acquire().await;
+    let r = client
+        .ocr_for(
+            Some(step.tenant),
+            OcrInput {
+                bytes: bytes.clone(),
+                mime: mime.to_string(),
+                pages: (!mime.starts_with("image/")).then(|| pages.to_vec()),
+            },
+        )
+        .await?;
+    let mut got: std::collections::BTreeMap<u32, String> =
+        r.pages.into_iter().map(|p| (p.index, p.markdown)).collect();
+    let missing: Vec<u32> = pages
+        .iter()
+        .copied()
+        .filter(|p| !got.contains_key(p))
+        .collect();
+    if !missing.is_empty() {
+        return Err(err(
+            ErrorClass::InvalidRequest,
+            "ocr_missing_page",
+            format!("the text OCR engine returned no text for requested pages {missing:?}"),
+        ));
+    }
+    got.retain(|p, _| pages.contains(p));
+    Ok(got)
+}
+
+/// One closed-set vision question about an ambiguous page of the batch.
+struct TieBreakAnswer {
+    label: String,
+    /// `None` when the answer is outside the closed set (the rule table stands).
+    engine: Option<crate::pipeline::router::Engine>,
+}
+
+async fn tiebreak_batch(
+    ctx: &Ctx,
+    router: &crate::pipeline::Router,
+    bytes: &bytes::Bytes,
+    mime: &str,
+    page: u32,
+) -> Result<Option<TieBreakAnswer>, StepError> {
+    use sha2::{Digest, Sha256};
+
+    let (Some(vision), Some(docling)) = (router.vision.as_ref(), ctx.docling_vlm.as_ref()) else {
+        return Ok(None);
+    };
+    if !router.tiebreak_allowed() {
+        return Ok(None);
+    }
+    let image = {
+        let _slot = ctx.heavy_slot().await;
+        docling
+            .page_image(bytes.clone(), ocr_filename(mime), page + 1)
+            .await?
+    };
+    let key: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(&image.0);
+        h.update(super::router::TIEBREAK_PROMPT.as_bytes());
+        h.update(vision.model.as_bytes());
+        let d = h.finalize();
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&d);
+        k
+    };
+    if let Some(engine) = router.cached(&key) {
+        return Ok(Some(TieBreakAnswer {
+            label: "cached".to_string(),
+            engine: Some(engine),
+        }));
+    }
+    let (_permit, client) = vision.client.acquire().await;
+    let answer = match client
+        .ask_for(
+            None,
+            &image.0,
+            &image.1,
+            super::router::TIEBREAK_PROMPT,
+            super::router::TIEBREAK_MAX_TOKENS,
+        )
+        .await
+    {
+        Ok((answer, _usage)) => answer,
+        Err(e) => {
+            router.tiebreak_failed();
+            return Err(e.into());
+        }
+    };
+    router.tiebreak_succeeded();
+    let engine = super::router::tiebreak_engine(&answer);
+    if let Some(engine) = engine {
+        router.remember(key, engine);
+    }
+    Ok(Some(TieBreakAnswer {
+        label: answer,
+        engine,
+    }))
+}
+
 async fn ocr_with_docling(
     ctx: &Ctx,
     step: &ClaimedStep,
@@ -1270,6 +1754,7 @@ async fn ocr_with_docling(
         embed_images: false,
         pipeline: None,
         vlm_preset: None,
+        include_page_images: false,
     };
     let vlm = input
         .engine
@@ -2012,6 +2497,15 @@ fn too_large(size: u64, max: u64) -> StepError {
 /// why; the worker's `fail` is then refused and the result dropped.
 /// The step needs `cap` and the job's tenant has none (no registration and no dev default):
 /// terminal, the job fails with a code the tenant can act on.
+/// A router step reached with no router (or no VLM engine) configured: a deployment bug, terminal.
+fn router_unavailable(message: &str) -> StepError {
+    err(
+        ErrorClass::InvalidRequest,
+        "router_unavailable",
+        message.to_string(),
+    )
+}
+
 fn not_configured(cap: Capability, step: &str) -> StepError {
     err(
         ErrorClass::InvalidRequest,

@@ -50,6 +50,7 @@ fn config(db: &TestDb, storage: &FakeStorage, webscraper: &str) -> Config {
         // No VLM host in this test: OCR stays on the in-pod sidecar path.
         docling_vlm_url: None,
         docling_vlm_preset: "granite_docling_v2_500m".to_string(),
+        router: None,
         webscraper_url: webscraper.to_string(),
         webscraper_token: None,
         strata_url: UNUSED_URL.to_string(),

@@ -7,6 +7,7 @@ pub mod detect;
 pub mod discover;
 pub mod figures;
 pub mod page_images;
+pub mod router;
 pub mod steps;
 pub mod triage;
 
@@ -44,6 +45,10 @@ pub fn audio_key(tenant: uuid::Uuid, job: uuid::Uuid, n: usize) -> String {
 /// Artefact (`ingest_artifacts`, per job) of the Convert step: `{"pages": [markdown per page]}`.
 pub const CONVERT_ARTIFACT: &str = "convert.json";
 
+/// Artefact of the Convert step carrying the OCR router's per-page features:
+/// `{"pages": [{chars, texts, tables, pictures, width, height, missing}]}`.
+pub const CONVERT_FEATURES_ARTIFACT: &str = "convert/features.json";
+
 /// Artefact of the Bundle step: the markdown delivered to strata.
 pub const BUNDLE_ARTIFACT: &str = "bundle.md";
 
@@ -75,6 +80,9 @@ pub struct Ctx {
     /// The optional VLM docling-serve (`STRATA_INGEST_DOCLING_VLM_URL`): OCR batches only, sent
     /// with `pipeline = vlm` and the configured preset. `None` = OCR stays on [`docling`].
     pub docling_vlm: Option<DoclingClient>,
+    /// The optional OCR engine router (`STRATA_INGEST_ROUTER_TEXT_URL`): per-page engine choice in
+    /// the OcrPages step. `None` = fixed-engine behaviour.
+    pub router: Option<Router>,
     pub webscraper: WebscraperClient,
     pub strata: StrataClient,
     /// Call outcomes of the deployment's default providers (`/health`); never a tenant's.
@@ -114,6 +122,10 @@ impl Ctx {
     /// Builds the clients from `cfg` on an existing pool (`cfg.database_url` is not used).
     pub fn with_pool(pool: PgPool, cfg: Config) -> Result<Ctx> {
         let providers = Providers::new(pool.clone(), &cfg.providers, cfg.provider_key.as_ref())?;
+        let router = match cfg.router.as_ref() {
+            Some(r) => Some(Router::build(r)?),
+            None => None,
+        };
         Ok(Ctx {
             storage: StorageClient::new(
                 &cfg.storage_url,
@@ -125,6 +137,7 @@ impl Ctx {
                 Some(url) => Some(DoclingClient::new(url)?),
                 None => None,
             },
+            router,
             webscraper: WebscraperClient::new(&cfg.webscraper_url, cfg.webscraper_token.clone())?,
             strata: StrataClient::new(&cfg.strata_url, cfg.strata_token.clone())?,
             pool,
@@ -135,5 +148,104 @@ impl Ctx {
             source_fetch: crate::sources::fetch::FetchOpts::default(),
             unrecorded: crate::metering::Unrecorded::default(),
         })
+    }
+}
+
+/// The OCR engine router's two lanes, built once from [`crate::config::RouterCfg`]. The text lane
+/// is an operator-configured Mistral `/ocr` client (no metering: it is the estate's own GPU); the
+/// vision lane exists only for the tie-breaker. Each lane has its own [`ProviderHealth`], kept
+/// out of `/health`'s provider block (that reports tenant defaults only).
+#[derive(Debug)]
+pub struct Router {
+    pub text: Arc<crate::providers::registry::Resolved<crate::providers::ocr::OcrClient>>,
+    pub vision:
+        Option<Arc<crate::providers::registry::Resolved<crate::providers::vision::VisionClient>>>,
+    pub tiebreak: crate::config::TieBreak,
+    /// Content hash (page image + question + model) → engine. Bounded; the same page class is
+    /// asked once per pod, and a repeat costs nothing.
+    cache: std::sync::Mutex<std::collections::HashMap<[u8; 32], crate::pipeline::router::Engine>>,
+    /// Circuit breaker: consecutive vision failures, and when it opened.
+    breaker: std::sync::Mutex<Breaker>,
+}
+
+/// Longest a vision outage keeps the tie-breaker off before it is retried.
+pub const TIEBREAK_BREAKER: std::time::Duration = std::time::Duration::from_secs(600);
+/// Consecutive vision failures that open the breaker.
+pub const TIEBREAK_MAX_FAILURES: u32 = 3;
+/// Most cached tie-breaker answers.
+pub const TIEBREAK_CACHE_MAX: usize = 256;
+
+#[derive(Debug, Default)]
+struct Breaker {
+    failures: u32,
+    opened: Option<std::time::Instant>,
+}
+
+impl Router {
+    fn build(cfg: &crate::config::RouterCfg) -> Result<Self> {
+        let text_health = Arc::new(ProviderHealth::default());
+        let text = crate::providers::registry::operator_lane::<crate::providers::ocr::OcrClient>(
+            &cfg.text,
+            text_health,
+        )?;
+        let vision = match cfg.vision.as_ref() {
+            Some(v) => Some(crate::providers::registry::operator_lane::<
+                crate::providers::vision::VisionClient,
+            >(v, Arc::new(ProviderHealth::default()))?),
+            None => None,
+        };
+        Ok(Self {
+            text,
+            vision,
+            tiebreak: cfg.tiebreak,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            breaker: std::sync::Mutex::new(Breaker::default()),
+        })
+    }
+
+    /// The cached answer for `key`, if any.
+    pub fn cached(&self, key: &[u8; 32]) -> Option<crate::pipeline::router::Engine> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    /// Remembers `answer` for `key` (the oldest entry is dropped at the cap).
+    pub fn remember(&self, key: [u8; 32], answer: crate::pipeline::router::Engine) {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= TIEBREAK_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, answer);
+    }
+
+    /// Whether the tie-breaker may be used now: closed while a vision outage is recent.
+    pub fn tiebreak_allowed(&self) -> bool {
+        let mut b = self.breaker.lock().unwrap_or_else(|p| p.into_inner());
+        match b.opened {
+            Some(at) if at.elapsed() < TIEBREAK_BREAKER => false,
+            Some(_) => {
+                *b = Breaker::default();
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Records a failed vision call; [`TIEBREAK_MAX_FAILURES`] in a row opens the breaker.
+    pub fn tiebreak_failed(&self) {
+        let mut b = self.breaker.lock().unwrap_or_else(|p| p.into_inner());
+        b.failures += 1;
+        if b.failures >= TIEBREAK_MAX_FAILURES {
+            b.opened = Some(std::time::Instant::now());
+        }
+    }
+
+    /// A successful vision call closes the breaker.
+    pub fn tiebreak_succeeded(&self) {
+        let mut b = self.breaker.lock().unwrap_or_else(|p| p.into_inner());
+        *b = Breaker::default();
     }
 }

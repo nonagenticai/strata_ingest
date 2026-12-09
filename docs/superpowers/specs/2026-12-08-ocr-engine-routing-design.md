@@ -1,15 +1,16 @@
 # Intelligent OCR engine routing — design
 
 Date: 2026-12-08 · Status: approved by the owner (approach D → A → B; corpus = fixtures + a
-bounded real sample; the mini2 chat repair is in scope) · Repo: strata_ingest
+bounded real sample; the vision host chat repair is in scope) · Repo: strata_ingest
 
 ## Intent
 
 strata-ingest now has two real OCR engines for scanned / low-text pages:
 
-- **granite-docling v2 (500M, MLX)** on mini2 — `docling.internal:9210`, deployed
-  2026-12-08. Measured 2–4 s/page, structure-aware (headings, tables, reading order).
-- **PaddleOCR-VL 1.5** on mini1 — the Mistral `/ocr` contract, reached through an OCR
+- **granite-docling v2 (500M, MLX)** on the VLM host (deployment config
+  `STRATA_INGEST_DOCLING_VLM_URL`), deployed 2026-12-08. Measured 2–4 s/page,
+  structure-aware (headings, tables, reading order).
+- **PaddleOCR-VL 1.5** on the media host — the Mistral `/ocr` contract, reached through an OCR
   provider registration; strong at raw glyphs, no document structure.
 
 Today the choice is configuration precedence, not evidence: a registered provider wins,
@@ -47,7 +48,7 @@ makes the choice measured and per page.
   of *URL* pages only; the provider OCR path sends the whole PDF to the vendor and docling
   renders internally. Ink coverage/rotation from a rendered page is therefore not available
   without a new dependency; the feature set must come from what Convert already produced.
-- mini2 is a 16 GB box at ~5 GB swap; docling peak 3.7 GB / idle 2.1 GB (idle unload 600 s).
+- the VLM host is a 16 GB box at ~5 GB swap; docling peak 3.7 GB / idle 2.1 GB (idle unload 600 s).
   Its Qwen2-VL chat endpoint is **currently broken for quantized weights**
   (`[metal::Device] Unable to load kernel affine_dequantize_float16_t_gs_64_b_4_hgs_0` — the
   known prebuilt-metallib pin trap), so the tie-breaker has a hard prerequisite.
@@ -78,7 +79,7 @@ no model call and no rasterizer. A batch is partitioned into contiguous per-engi
 when the router actually disagrees within it; otherwise it stays one step as today.
 
 **B — VLM tie-breaker (off, and gated).** When A's rule lands inside an ambiguity band, send
-**one** sampled page image to the mini2 vision endpoint with a closed-set prompt (printed
+**one** sampled page image to the vision endpoint with a closed-set prompt (printed
 text / tables / form / handwriting / photo+text / multi-column), cached by content hash, with a
 circuit breaker so a vision outage degrades to A. B has two prerequisites that do not exist
 today: the chat endpoint must load a quantized VLM again (the `_hgs_0` metallib fix, or an

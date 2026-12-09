@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-use strata_ingest::config::{Config, Mode, ProvidersFile, Region, Secret};
+use strata_ingest::config::{Config, Mode, ProvidersFile, Region, Secret, TieBreak};
 use strata_ingest::error::IngestError;
 use strata_ingest::limits::Limits;
 use uuid::Uuid;
@@ -669,4 +669,88 @@ fn check_config_exit_codes() {
     assert!(!out.status.success(), "invalid config exits non-zero");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("region"), "{stderr}");
+}
+
+#[test]
+fn config_takes_the_ocr_router_and_requires_its_vlm_engine() {
+    let providers = TempFile::new("region = \"eu\"\n");
+    let mut e = full_env(&providers);
+    e.insert(
+        "STRATA_INGEST_DOCLING_VLM_URL".into(),
+        "http://docling.example.com:9210".into(),
+    );
+    e.insert(
+        "STRATA_INGEST_ROUTER_TEXT_URL".into(),
+        "http://text.example.com:9131/v1".into(),
+    );
+    e.insert(
+        "STRATA_INGEST_ROUTER_TEXT_API_KEY".into(),
+        "router-key".into(),
+    );
+    e.insert(
+        "STRATA_INGEST_ROUTER_TEXT_MODEL".into(),
+        "PaddleOCR-VL-1.5-bf16".into(),
+    );
+    let cfg = Config::from_map(&e).expect("valid");
+    let router = cfg.router.as_ref().expect("router configured");
+    assert_eq!(router.text.base_url, "http://text.example.com:9131/v1");
+    assert_eq!(router.text.dialect, "mistral");
+    assert_eq!(router.text.model, "PaddleOCR-VL-1.5-bf16");
+    assert_eq!(router.text.timeout_ms, 300_000);
+    assert_eq!(router.text.concurrency, 1);
+    assert!(router.vision.is_none());
+    assert_eq!(router.tiebreak, TieBreak::Off);
+
+    // A router without its VLM engine cannot route: startup refuses it.
+    let mut e = e.clone();
+    e.remove("STRATA_INGEST_DOCLING_VLM_URL");
+    assert!(
+        Config::from_map(&e).is_err(),
+        "the router needs the VLM engine"
+    );
+
+    // `vision` needs a vision engine, and an unknown mode is refused.
+    let mut e = full_env(&providers);
+    e.insert(
+        "STRATA_INGEST_DOCLING_VLM_URL".into(),
+        "http://docling.example.com:9210".into(),
+    );
+    e.insert(
+        "STRATA_INGEST_ROUTER_TEXT_URL".into(),
+        "http://text.example.com:9131/v1".into(),
+    );
+    e.insert("STRATA_INGEST_ROUTER_TEXT_API_KEY".into(), "k".into());
+    e.insert("STRATA_INGEST_ROUTER_TEXT_MODEL".into(), "m".into());
+    e.insert("STRATA_INGEST_OCR_ROUTER_TIEBREAK".into(), "vision".into());
+    assert!(
+        Config::from_map(&e).is_err(),
+        "vision needs a vision engine"
+    );
+    e.insert(
+        "STRATA_INGEST_ROUTER_VISION_URL".into(),
+        "http://vision.example.com:9131/v1".into(),
+    );
+    e.insert("STRATA_INGEST_ROUTER_VISION_API_KEY".into(), "k".into());
+    e.insert("STRATA_INGEST_ROUTER_VISION_MODEL".into(), "vlm".into());
+    let cfg = Config::from_map(&e).expect("valid");
+    assert_eq!(cfg.router.unwrap().tiebreak, TieBreak::Vision);
+    e.insert(
+        "STRATA_INGEST_OCR_ROUTER_TIEBREAK".into(),
+        "sometimes".into(),
+    );
+    assert!(Config::from_map(&e).is_err(), "unknown tie-break mode");
+}
+
+#[test]
+fn config_has_no_router_unless_a_text_engine_is_named() {
+    let providers = TempFile::new("region = \"eu\"\n");
+    let mut e = full_env(&providers);
+    e.insert(
+        "STRATA_INGEST_DOCLING_VLM_URL".into(),
+        "http://docling.example.com:9210".into(),
+    );
+    assert!(Config::from_map(&e).expect("valid").router.is_none());
+    // A mode that needs the router, without one, is refused rather than silently ignored.
+    e.insert("STRATA_INGEST_OCR_ROUTER_TIEBREAK".into(), "vision".into());
+    assert!(Config::from_map(&e).is_err());
 }

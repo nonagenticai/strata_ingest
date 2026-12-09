@@ -27,7 +27,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use common::{FAKE_KEY, FakeStorage, STORAGE_BUCKET, TestDb, docling_url, shared_fake_url};
-use strata_ingest::config::{Config, Mode, ProviderCfg, ProvidersFile, Region, Secret};
+use strata_ingest::config::{
+    Config, Mode, ProviderCfg, ProvidersFile, Region, RouterCfg, Secret, TieBreak,
+};
 use strata_ingest::db::jobs::{self, NewJob};
 use strata_ingest::db::steps::{ClaimedStep, StepKind};
 use strata_ingest::limits::Limits;
@@ -233,6 +235,63 @@ async fn docling_vlm_mock(reply: Value) -> (String, Arc<Mutex<usize>>) {
     (spawn(app).await, calls)
 }
 
+/// The two 1-based bounds of the multipart `page_range` field, from a raw request body.
+fn page_range_from_form(body: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut rest = text;
+    let mut vals = Vec::new();
+    while let Some(i) = rest.find("name=\"page_range\"") {
+        rest = &rest[i + 17..];
+        let after = rest.split_once("\r\n\r\n")?.1;
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        vals.push(digits.parse::<u32>().ok()?);
+        rest = after;
+    }
+    match vals.as_slice() {
+        [a, b] => Some((*a, *b)),
+        _ => None,
+    }
+}
+
+/// A VLM stand-in that answers the requested `page_range` with exactly that many pages, and
+/// records every range it was asked for. The router splits a batch into runs, so the reply must
+/// match each run's width.
+async fn docling_vlm_range_mock() -> (String, Arc<Mutex<Vec<(u32, u32)>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/v1/convert/file",
+            post(
+                |State(calls): State<Arc<Mutex<Vec<(u32, u32)>>>>, body: AxumBytes| async move {
+                    let range = page_range_from_form(&body).unwrap_or((1, 3));
+                    calls.lock().await.push(range);
+                    let n = (range.1 - range.0 + 1) as usize;
+                    let md = (0..n)
+                        .map(|i| format!("vlm page {}", range.0 + i as u32))
+                        .collect::<Vec<_>>()
+                        .join("\n\n<!-- page-break -->\n\n");
+                    let pages: serde_json::Map<String, Value> = (range.0..=range.1)
+                        .map(|p| (p.to_string(), json!({})))
+                        .collect();
+                    let texts: Vec<Value> = (range.0..=range.1)
+                        .map(|p| json!({"prov": [{"page_no": p}]}))
+                        .collect();
+                    axum::Json(json!({
+                        "document": {
+                            "filename": "document.pdf",
+                            "md_content": md,
+                            "json_content": {"pages": pages, "texts": texts},
+                        },
+                        "status": "success",
+                        "errors": [],
+                    }))
+                },
+            ),
+        )
+        .with_state(calls.clone());
+    (spawn(app).await, calls)
+}
+
 /// A VLM conversion of the three-page `scanned.pdf` window: page-break markdown and the matching
 /// page objects, the shape docling-serve returns.
 fn vlm_pages_reply() -> Value {
@@ -338,6 +397,33 @@ async fn env_with_vlm(
     docling_vlm_url: Option<&str>,
     max_attempts: Option<i32>,
 ) -> Env {
+    env_full(p, ocr_override, docling_vlm_url, max_attempts, None).await
+}
+
+/// [`env_with_vlm`], with the OCR router configured: `(text engine base URL, vision engine base
+/// URL, tie-break)`; both lanes point at the test's fakes.
+async fn env_with_router(
+    p: Providers,
+    docling_vlm_url: &str,
+    text_url: &str,
+    vision_url: Option<&str>,
+    tiebreak: TieBreak,
+) -> Env {
+    let router = RouterCfg {
+        text: provider(text_url, "mistral"),
+        vision: vision_url.map(|u| provider(u, "openai")),
+        tiebreak,
+    };
+    env_full(p, None, Some(docling_vlm_url), None, Some(router)).await
+}
+
+async fn env_full(
+    p: Providers,
+    ocr_override: Option<&str>,
+    docling_vlm_url: Option<&str>,
+    max_attempts: Option<i32>,
+    router: Option<RouterCfg>,
+) -> Env {
     let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
     let (strata, received) = strata_mock().await;
     let fake = if p.ocr || p.vision || p.transcribe {
@@ -360,6 +446,7 @@ async fn env_with_vlm(
         // No VLM host unless a test supplies one: OCR stays on the in-pod sidecar path.
         docling_vlm_url: docling_vlm_url.map(str::to_string),
         docling_vlm_preset: "granite_docling_v2_500m".to_string(),
+        router,
         webscraper_url: UNUSED_URL.to_string(),
         webscraper_token: None,
         strata_url: strata,
@@ -1123,4 +1210,89 @@ async fn crash_mid_step_resumes() {
     );
     let text = delivered(&e, "mixed.pdf").await;
     assert!(bundle_pages(&text)[1].contains("mock ocr page 1"), "{text}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// OCR engine router
+
+/// The router runs exactly the engines it recorded, and every page is written: the recorded
+/// decision and the fake that was called must agree, page by page.
+#[tokio::test]
+async fn router_runs_the_engine_it_recorded_for_each_page() {
+    let _lane = DOCLING_LANE.lock().await;
+    let (vlm, vlm_calls) = docling_vlm_range_mock().await;
+    let (text, text_state) = mock_ocr().await;
+    let e = env_with_router(Providers::default(), &vlm, &text, None, TieBreak::Off).await;
+    let job = upload(&e.ctx, "scanned.pdf", options("auto", false)).await;
+    let statuses = run_jobs(&e.ctx, &[job], default_runner()).await;
+    assert_eq!(statuses[0].0, "completed", "{statuses:?}");
+
+    let steps = steps_of(&e.db.pool, job).await;
+    let keys = ocr_steps(&steps);
+    assert_eq!(keys.len(), 1, "{steps:?}");
+    assert!(keys[0].starts_with("rt-"), "{keys:?}");
+
+    let out = step_output(&e.db.pool, job, StepKind::OcrPages).await;
+    assert_eq!(out["engine"], "router");
+    let routing = &out["routing"];
+    assert_eq!(routing["rule_id"], "ocr-router-v1");
+    let pages = routing["pages"].as_object().expect("per-page decisions");
+    assert_eq!(pages.len(), 3, "{routing}");
+    assert_eq!(out["written"], 3);
+
+    let text_calls: Vec<Vec<u32>> = text_state
+        .calls
+        .lock()
+        .await
+        .keys()
+        .map(|k| serde_json::from_str(k).expect("a pages key is a JSON array"))
+        .collect();
+    let vlm_ranges = vlm_calls.lock().await.clone();
+    for (page, d) in pages {
+        let page: u32 = page.parse().expect("page key");
+        match d["engine"].as_str().expect("engine") {
+            "docling-vlm" => assert!(
+                vlm_ranges
+                    .iter()
+                    .any(|(a, b)| page >= *a - 1 && page <= *b - 1),
+                "page {page} claims the VLM but no VLM call covered it: {vlm_ranges:?}"
+            ),
+            "text" => assert!(
+                text_calls.iter().any(|c| c.contains(&page)),
+                "page {page} claims the text engine but no text call covered it: {text_calls:?}"
+            ),
+            other => panic!("unknown engine {other:?}"),
+        }
+    }
+    let text = delivered(&e, "scanned.pdf").await;
+    assert!(
+        text.contains("vlm page") || text.contains("mock ocr page"),
+        "{text}"
+    );
+}
+
+/// A routed engine that is unreachable never fails the job: the other engine runs and the
+/// recorded decisions name it.
+#[tokio::test]
+async fn router_falls_back_to_the_other_engine_when_one_is_unreachable() {
+    let _lane = DOCLING_LANE.lock().await;
+    let (vlm, vlm_calls) = docling_vlm_range_mock().await;
+    // Nothing listens on `UNUSED_URL`: every text call is a transport failure (Retryable).
+    let e = env_with_router(Providers::default(), &vlm, UNUSED_URL, None, TieBreak::Off).await;
+    let job = upload(&e.ctx, "scanned.pdf", options("auto", false)).await;
+    let statuses = run_jobs(&e.ctx, &[job], default_runner()).await;
+    assert_eq!(statuses[0].0, "completed", "{statuses:?}");
+
+    let out = step_output(&e.db.pool, job, StepKind::OcrPages).await;
+    assert_eq!(out["written"], 3);
+    for d in out["routing"]["pages"].as_object().expect("pages").values() {
+        assert_eq!(
+            d["engine"], "docling-vlm",
+            "the record must name the engine that ran"
+        );
+    }
+    assert!(
+        !vlm_calls.lock().await.is_empty(),
+        "the VLM must have covered every page"
+    );
 }

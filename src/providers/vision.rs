@@ -84,7 +84,31 @@ impl VisionClient {
         image: &[u8],
         mime: &str,
     ) -> Result<(String, Usage), ProviderError> {
-        let r = self.call(effective_tenant, image, mime).await;
+        let r = self
+            .call(
+                effective_tenant,
+                image,
+                mime,
+                CAPTION_PROMPT,
+                CAPTION_MAX_TOKENS,
+            )
+            .await;
+        self.http.record(r)
+    }
+
+    /// One closed-set question about `image` (the OCR router's tie-breaker): the caller's prompt
+    /// and token cap. The answer is the model's text; interpreting it is the caller's.
+    pub async fn ask_for(
+        &self,
+        effective_tenant: Option<Uuid>,
+        image: &[u8],
+        mime: &str,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> Result<(String, Usage), ProviderError> {
+        let r = self
+            .call(effective_tenant, image, mime, prompt, max_tokens)
+            .await;
         self.http.record(r)
     }
 
@@ -93,17 +117,19 @@ impl VisionClient {
         effective_tenant: Option<Uuid>,
         image: &[u8],
         mime: &str,
+        prompt: &str,
+        max_tokens: u32,
     ) -> Result<(String, Usage), ProviderError> {
         let body = json!({
             "model": self.http.model(),
             "messages": [{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": CAPTION_PROMPT},
+                    {"type": "text", "text": prompt},
                     {"type": "image_url", "image_url": {"url": data_url(mime, image)}},
                 ],
             }],
-            "max_tokens": CAPTION_MAX_TOKENS,
+            "max_tokens": max_tokens,
         });
         let bytes = serde_json::to_vec(&body).expect("a json! value always serializes");
         let resp: ChatResponse = self
