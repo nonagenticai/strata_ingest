@@ -274,37 +274,37 @@ fn page_range_from_form(body: &[u8]) -> Option<(u32, u32)> {
 /// A VLM stand-in that answers the requested `page_range` with exactly that many pages, and
 /// records every range it was asked for. The router splits a batch into runs, so the reply must
 /// match each run's width.
-async fn docling_vlm_range_mock() -> (String, Arc<Mutex<Vec<(u32, u32)>>>) {
-    let calls = Arc::new(Mutex::new(Vec::new()));
+type Ranges = Arc<Mutex<Vec<(u32, u32)>>>;
+
+async fn docling_vlm_range_mock() -> (String, Ranges) {
+    let calls: Ranges = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route(
             "/v1/convert/file",
-            post(
-                |State(calls): State<Arc<Mutex<Vec<(u32, u32)>>>>, body: AxumBytes| async move {
-                    let range = page_range_from_form(&body).unwrap_or((1, 3));
-                    calls.lock().await.push(range);
-                    let n = (range.1 - range.0 + 1) as usize;
-                    let md = (0..n)
-                        .map(|i| format!("vlm page {}", range.0 + i as u32))
-                        .collect::<Vec<_>>()
-                        .join("\n\n<!-- page-break -->\n\n");
-                    let pages: serde_json::Map<String, Value> = (range.0..=range.1)
-                        .map(|p| (p.to_string(), json!({})))
-                        .collect();
-                    let texts: Vec<Value> = (range.0..=range.1)
-                        .map(|p| json!({"prov": [{"page_no": p}]}))
-                        .collect();
-                    axum::Json(json!({
-                        "document": {
-                            "filename": "document.pdf",
-                            "md_content": md,
-                            "json_content": {"pages": pages, "texts": texts},
-                        },
-                        "status": "success",
-                        "errors": [],
-                    }))
-                },
-            ),
+            post(|State(calls): State<Ranges>, body: AxumBytes| async move {
+                let range = page_range_from_form(&body).unwrap_or((1, 3));
+                calls.lock().await.push(range);
+                let n = (range.1 - range.0 + 1) as usize;
+                let md = (0..n)
+                    .map(|i| format!("vlm page {}", range.0 + i as u32))
+                    .collect::<Vec<_>>()
+                    .join("\n\n<!-- page-break -->\n\n");
+                let pages: serde_json::Map<String, Value> = (range.0..=range.1)
+                    .map(|p| (p.to_string(), json!({})))
+                    .collect();
+                let texts: Vec<Value> = (range.0..=range.1)
+                    .map(|p| json!({"prov": [{"page_no": p}]}))
+                    .collect();
+                axum::Json(json!({
+                    "document": {
+                        "filename": "document.pdf",
+                        "md_content": md,
+                        "json_content": {"pages": pages, "texts": texts},
+                    },
+                    "status": "success",
+                    "errors": [],
+                }))
+            }),
         )
         .with_state(calls.clone());
     (spawn(app).await, calls)
@@ -1493,7 +1493,7 @@ async fn ocr_engine_benchmark() {
                 Ok(Some(b)) => serde_json::from_str(&b).unwrap_or_default(),
                 _ => BenchFeatures::default(),
             };
-        for page in 0..vlm.pages.len() {
+        for (page, vtext) in vlm.pages.iter().enumerate() {
             let want: &[String] = if page < 3 { x.page(page + 1) } else { &[] };
             let heads: &[String] = if page < 3 { x.headings(page + 1) } else { &[] };
             let f = feats.pages.get(page).cloned().unwrap_or_default();
@@ -1508,9 +1508,9 @@ async fn ocr_engine_benchmark() {
                     missing: f.missing,
                 },
             );
-            let vs = found_in(&vlm.pages[page], want);
+            let vs = found_in(vtext, want);
             let ts = txt.pages.get(page).map(|p| found_in(p, want)).unwrap_or(0);
-            let vh = found_in(&vlm.pages[page], heads);
+            let vh = found_in(vtext, heads);
             let th = txt.pages.get(page).map(|p| found_in(p, heads)).unwrap_or(0);
             eprintln!(
                 "| {name} | {} | {} | {} | {} | {} | {vs}/{} | {ts}/{} | {vh}/{} | {th}/{} | {} |",
