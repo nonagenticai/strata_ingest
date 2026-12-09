@@ -1506,12 +1506,12 @@ async fn ocr_engine_benchmark() {
         txt_ms += txt.ms;
         vlm_pages += vlm.ocr_pages;
         txt_pages += txt.ocr_pages;
-        for page in 0..vlm.pages.len() {
+        for (page, vtext) in vlm.pages.iter().enumerate() {
             let want: &[String] = if page < 3 { x.page(page + 1) } else { &[] };
             let heads: &[String] = if page < 3 { x.headings(page + 1) } else { &[] };
             let rows: &[Vec<String>] = if page == 1 { &x.table.rows } else { &[] };
             for (engine, md) in [
-                ("docling-vlm", &vlm.pages[page]),
+                ("docling-vlm", vtext),
                 ("text", &txt.pages.get(page).cloned().unwrap_or_default()),
             ] {
                 let s = found_in(md, want);
