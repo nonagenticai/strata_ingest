@@ -552,6 +552,17 @@ struct Options {
 /// Convert a PDF one window of `limits.convert_pages_per_window` pages per docling request,
 /// joining the windows' markdown on [`PAGE_BREAK`].
 ///
+/// Appends `block` as the next page of the joined markdown, one [`PAGE_BREAK`] between pages.
+/// `any` must persist across windows: a blank block leaves `markdown` unchanged, so deriving the
+/// separator state from the text would collapse a leading run of blank pages into one.
+fn append_page(markdown: &mut String, any: &mut bool, block: &str) {
+    if *any {
+        markdown.push_str(&format!("\n\n{PAGE_BREAK}\n\n"));
+    }
+    markdown.push_str(block);
+    *any = true;
+}
+
 /// docling holds every page of the request it converts (layout rasterises all of them), so one
 /// request for a whole book outgrows the sidecar and is OOM-killed (measured 2026-12-06: exit
 /// 137 three seconds into a 393-page conversion under a 3 GiB limit). A window bounds both that
@@ -577,6 +588,9 @@ async fn convert_pdf_windows(
     let mut missing: Vec<usize> = Vec::new();
     let mut page_stats: Vec<(usize, PageStat)> = Vec::new();
     let mut windows = 0usize;
+    // Whether any page has been appended yet. It must persist across windows: a leading run of
+    // blank pages leaves `markdown` empty, and re-deriving the flag from that would collapse it.
+    let mut any = false;
     loop {
         let last = first.saturating_add(width - 1).min(max);
         let r = ctx
@@ -630,33 +644,25 @@ async fn convert_pdf_windows(
         } else {
             (0, 0)
         };
-        let mut any = !markdown.is_empty();
-        let mut append = |block: &str| {
-            if any {
-                markdown.push_str(&format!("\n\n{PAGE_BREAK}\n\n"));
-            }
-            markdown.push_str(block);
-            any = true;
-        };
         for p in first..first + lead {
-            append("");
+            append_page(&mut markdown, &mut any, "");
             missing.push(p as usize);
         }
         // Append the window's pages even when its markdown is empty (a blank page reports
         // `page_count = 1` with `md_content = ""`); skipping it shifts every later page down one
         // against the absolute page numbers in `page_stats` and the OCR batches.
         if r.page_count > 0 || !r.markdown.is_empty() {
-            append(&r.markdown);
+            append_page(&mut markdown, &mut any, &r.markdown);
         }
         for p in last.saturating_sub(tail) + 1..=last {
-            append("");
+            append_page(&mut markdown, &mut any, "");
             missing.push(p as usize);
         }
         if r.page_count == 0 && r.status == "partial_success" {
             // The whole requested window failed: keep one blank page per requested page and walk
             // on. An empty window with `success` is the document ending, handled just below.
             for p in first..=last {
-                append("");
+                append_page(&mut markdown, &mut any, "");
                 missing.push(p as usize);
             }
             if last >= max {

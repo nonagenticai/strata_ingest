@@ -69,9 +69,10 @@ pub const SLOT_WAIT_MARGIN_S: u64 = 5 * 60;
 /// Longest single wait of a step for a shared slot (provider permit / rpm, the Convert slot, a
 /// storage upload slot). Waits do not count against the step deadline (see `step_clock`); past
 /// this the run is abandoned with `slot_wait_timeout` and re-queued after a backoff WITHOUT using
-/// up an attempt (rulings R35; at most [`MAX_SLOT_WAIT_REQUEUES`] times). Derived from the
-/// longest holder of the heavy slot (a Convert, [`STEP_DEADLINE_CONVERT_S`]) plus a margin, so a
-/// step queued behind one maximal Convert is served instead of timing out.
+/// up an attempt (rulings R35; at most [`MAX_SLOT_WAIT_REQUEUES`] times). The bound covers the
+/// fixed Convert ceiling ([`STEP_DEADLINE_CONVERT_S`]) plus a margin. A PDF Convert's scaled
+/// ceiling ([`Limits::convert_deadline`]) can be longer — a waiter behind it is served by the
+/// requeues (no attempt is used), which the test below pins.
 pub const SLOT_WAIT_MAX_S: u64 = STEP_DEADLINE_CONVERT_S + SLOT_WAIT_MARGIN_S;
 const _: () = assert!(SLOT_WAIT_MAX_S > STEP_DEADLINE_CONVERT_S);
 const _: () = assert!(SLOT_WAIT_MAX_S > STEP_DEADLINE_OCR_PAGES_S);
@@ -183,10 +184,11 @@ impl Default for Limits {
 
 impl Limits {
     /// The working ceiling of one Convert run: one docling request per page window, each bounded
-    /// by [`crate::infra::docling::TIMEOUT_S`], plus the non-windowed ceiling. Without the
-    /// scaling a 500-page book (16 windows) could never finish inside a fixed 3600 s ceiling, and
-    /// a slow third window would be killed as `step_timeout` instead of the classified docling
-    /// timeout. Each request stays capped, so this only bounds how many windows may be walked.
+    /// by [`crate::infra::docling::TIMEOUT_S`], plus the floor. Without the scaling a 500-page
+    /// book (16 windows) could never finish inside a fixed 3600 s ceiling, and a slow third
+    /// window would be killed as `step_timeout` instead of the classified docling timeout.
+    /// Applied to every Convert: a non-PDF format is one request bounded at 1800 s, so the extra
+    /// headroom is inert there; this only bounds how many windows a PDF may walk.
     pub fn convert_deadline(&self) -> std::time::Duration {
         let windows = (u64::from(self.max_pdf_pages) + 1)
             .div_ceil(u64::from(self.convert_pages_per_window.max(1)));
@@ -333,5 +335,11 @@ mod convert_deadline_tests {
         );
         // Never below the non-windowed ceiling.
         assert!(small.convert_deadline().as_secs() >= STEP_DEADLINE_CONVERT_S);
+        // A maximal book's scaled ceiling is longer than the slot-wait bound on purpose: a step
+        // queued behind it is served by `slot_wait_timeout` requeues, which use no attempts.
+        assert!(
+            Limits::default().convert_deadline().as_secs() > SLOT_WAIT_MAX_S,
+            "the requeue interaction this documents must stay real"
+        );
     }
 }
