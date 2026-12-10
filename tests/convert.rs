@@ -2800,4 +2800,10 @@ async fn convert_stops_cleanly_when_the_document_ends_on_a_window_boundary() {
             json!(rich(4))
         ]
     );
+    let out = convert_output(&db.pool, job).await;
+    assert_eq!(
+        out["docling"]["status"], "success",
+        "the past-EOF window must not mark a successful conversion failed: {out}"
+    );
+    assert_eq!(out["docling"]["errors"], json!([]), "{out}");
 }
