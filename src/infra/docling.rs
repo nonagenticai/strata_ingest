@@ -543,6 +543,34 @@ impl DoclingClient {
             // vlm pipeline also reports a whole-request failure when its device runs out of
             // memory - a condition that clears on a retry. `skipped` is always deliberate.
             "failure" | "skipped" => {
+                // docling 1.41 answers a window that STARTS past the document's last page with
+                // status=failure, an empty document and a policy error naming the page count
+                // ("Document has 3 pages, fewer than the requested page_range start 5"). That is
+                // how the window walk learns the book has ended — not a conversion failure.
+                // Measured 2026-12-10 against the deployed server; the older answer this client
+                // assumed was `success` with a null document.
+                let no_pages = parsed
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.json_content.as_ref())
+                    .is_none_or(|j| j.pages.is_empty());
+                let past_end = windowed
+                    && no_pages
+                    && errors.iter().any(|e| {
+                        e.to_ascii_lowercase()
+                            .contains("fewer than the requested page_range start")
+                    });
+                if past_end {
+                    return Ok(DoclingResult {
+                        markdown: String::new(),
+                        page_count: 0,
+                        status: parsed.status,
+                        errors,
+                        missing_pages: Vec::new(),
+                        pages: Vec::new(),
+                        page_images: Vec::new(),
+                    });
+                }
                 let transient = parsed.status == "failure" && failure_is_transient(&errors);
                 let class = if transient {
                     ErrorClass::Retryable

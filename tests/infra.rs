@@ -1549,3 +1549,48 @@ async fn docling_asks_for_page_images_only_when_asked_and_returns_them() {
             .any(|(n, _, v)| n == "include_page_images" && v == b"true")
     );
 }
+
+/// docling 1.41 answers a window that starts past the document's last page with status=failure,
+/// an empty document and a policy error naming the page count. The window walk must read that as
+/// "the book ended", not as a conversion failure; the same body without a window is still an
+/// error.
+#[tokio::test]
+async fn docling_past_eof_window_is_the_walk_end_not_a_failure() {
+    let reply = json!({
+        "document": {"filename": "a.pdf", "md_content": "", "json_content": {"pages": {}}},
+        "status": "failure",
+        "errors": [{
+            "component_type": "user_input", "module_name": "",
+            "error_message": "Document has 3 pages, fewer than the requested page_range start 5.",
+            "category": "policy", "page_no": null
+        }],
+        "processing_time": 0.1, "timings": {}
+    });
+    let (url, _cap) = docling_fake(StatusCode::OK, reply).await;
+    let client = DoclingClient::new(&url).unwrap();
+    let r = client
+        .convert(
+            Bytes::from_static(b"%PDF-1.7 fake"),
+            "a.pdf",
+            DoclingOpts {
+                page_range: Some((5, 6)),
+                ..DoclingOpts::default()
+            },
+        )
+        .await
+        .expect("an empty past-end window is not an error");
+    assert_eq!(r.page_count, 0);
+    assert!(r.markdown.is_empty());
+
+    // Not a window (a whole-document conversion): the same body is a real failure.
+    let err = client
+        .convert(
+            Bytes::from_static(b"%PDF-1.7 fake"),
+            "a.pdf",
+            DoclingOpts::default(),
+        )
+        .await
+        .expect_err("unwindowed failures stay failures");
+    assert_eq!(err.class, ErrorClass::InvalidRequest);
+    assert_eq!(err.code, "convert_failed");
+}
