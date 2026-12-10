@@ -2700,3 +2700,104 @@ async fn convert_keeps_a_blank_page_at_window_width_one() {
         "the blank first page must not shift the rest"
     );
 }
+
+/// A docling 1.41 stand-in: like [`docling_windowed`], but a window that starts past the
+/// document's last page answers `status=failure` with "fewer than the requested page_range
+/// start" — the shape the deployed server actually returns.
+async fn docling_windowed_141(pages: Vec<String>) -> (String, Captured) {
+    let captured: Captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/v1/convert/file",
+            post(
+                |State((cap, pages)): State<(Captured, Arc<Vec<String>>)>,
+                 headers: HeaderMap,
+                 body: Bytes| async move {
+                    let req = (headers, body.to_vec());
+                    cap.lock().await.push(req.clone());
+                    let range = form_field(&req, "page_range");
+                    let (first, last) = match range.as_slice() {
+                        [a, b] => (
+                            a.parse::<usize>().expect("page_range first"),
+                            b.parse::<usize>().expect("page_range last"),
+                        ),
+                        _ => (1, pages.len().max(1)),
+                    };
+                    if first > pages.len() {
+                        return axum::Json(json!({
+                            "document": {"filename": "document.pdf", "md_content": "",
+                                         "json_content": {"pages": {}}},
+                            "status": "failure",
+                            "errors": [{"component_type": "user_input", "module_name": "",
+                                        "error_message": format!(
+                                            "Document has {} pages, fewer than the requested \
+                                             page_range start {first}.", pages.len()),
+                                        "category": "policy", "page_no": null}],
+                            "processing_time": 0.1, "timings": {}
+                        }));
+                    }
+                    let window: Vec<usize> = (first..=last).filter(|p| *p <= pages.len()).collect();
+                    let md = window
+                        .iter()
+                        .map(|p| pages[p - 1].clone())
+                        .collect::<Vec<_>>()
+                        .join(&format!("\n\n{PAGE_BREAK}\n\n"));
+                    let keys: serde_json::Map<String, Value> = window
+                        .iter()
+                        .map(|p| (p.to_string(), json!({"width": 612, "height": 792})))
+                        .collect();
+                    axum::Json(json!({
+                        "document": {"filename": "document.pdf", "md_content": md,
+                                     "json_content": {"pages": keys}},
+                        "status": "success", "errors": [],
+                        "processing_time": 0.1, "timings": {}
+                    }))
+                },
+            ),
+        )
+        .with_state((captured.clone(), Arc::new(pages)));
+    (spawn(app).await, captured)
+}
+
+/// A document whose last page lands exactly on a window boundary must still convert: the walk
+/// asks for the next window, and docling 1.41 answers it with the past-EOF failure shape.
+#[tokio::test]
+async fn convert_stops_cleanly_when_the_document_ends_on_a_window_boundary() {
+    let pages: Vec<String> = (1..=4).map(rich).collect();
+    let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
+    let (docling_url, docling) = docling_windowed_141(pages.clone()).await;
+    let mut cfg = config(&db, &storage, UNUSED_URL);
+    cfg.docling_url = docling_url;
+    cfg.limits = Limits {
+        convert_pages_per_window: 2,
+        ..Limits::default()
+    };
+    let ctx = Arc::new(Ctx::with_pool(db.pool.clone(), cfg).unwrap());
+    let job = upload_with(&ctx, "book.pdf", fixture("sample.pdf"), opts("off", false)).await;
+    run_jobs(&ctx, &db.pool, &[job]).await;
+    assert_eq!(job_row(&db.pool, job).await.0, "completed");
+    let ranges: Vec<Vec<String>> = docling
+        .lock()
+        .await
+        .iter()
+        .map(|r| form_field(r, "page_range"))
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![
+            vec!["1".to_string(), "2".to_string()],
+            vec!["3".to_string(), "4".to_string()],
+            vec!["5".to_string(), "6".to_string()],
+        ]
+    );
+    let cj = convert_json(&ctx, job).await;
+    assert_eq!(
+        cj["pages"].as_array().expect("pages"),
+        &vec![
+            json!(rich(1)),
+            json!(rich(2)),
+            json!(rich(3)),
+            json!(rich(4))
+        ]
+    );
+}
