@@ -92,19 +92,29 @@ Measured 2026-12-09 against the deployed engines, 6 low-text pages across the th
 | alternating 3 | docling-vlm | 5/5 | 2/2 | — | 897 |
 | alternating 3 | text | 5/5 | 0/2 | — | 925 |
 
-| engine | snippet recall | heading recall | table rows | latency |
+| engine | snippet recall | heading recall | table rows | OCR call | job wall |
 |---|---|---|---|---|
-| `docling-vlm` | 28/28 = 1.000 | 10/10 = 1.000 | 8/8 | 4.2 s/page |
-| `text` | 28/28 = 1.000 | 0/10 = 0.000 | 0/8 | 19.6 s/page |
+| `docling-vlm` | 28/28 = 1.000 | 10/10 = 1.000 | 8/8 | 4.2 s/page | 12.1 s/page |
+| `text` | 28/28 = 1.000 | 0/10 = 0.000 | 0/8 | 19.6 s/page | 22.0 s/page |
 
-Timing: the VLM OCR'd the six pages in 25.5 s total (12.4 s for the three-page window, 4.3 s each
-for the single-page windows); the text engine took 117.7 s (58.8 s warm for the three-page window,
-19.7 s and 39.2 s for the one- and two-page windows).
+Two timing columns, because they answer different questions:
+
+- **OCR call** — the engine request alone. The VLM converted the six pages in 25.5 s (12.4 s for
+  the three-page window, 4.3 s each for the single-page windows); the text engine took 117.7 s
+  (58.8 s warm for the three-page window, 19.7 s and 39.2 s for the one- and two-page windows).
+- **Job wall** — the metric the harness measures (job wall time ÷ OCR'd pages, so Convert is
+  included): 12.1 s/page against 22.0 s/page, a 1.8× difference because Convert dominates a
+  small document. The OCR-call ratio, 4.7×, is the one the engine choice is about.
+
+The ignored harness (`ocr_engine_benchmark`) reproduced the scores exactly after its fix — 28/28
+snippets, 10/10 headings, 8 table rows, 0/8 — over the same six pages, so the table is
+reproducible rather than a one-off probe.
 
 ## Verdict
 
 **The router is not enabled.** On every measured page class the text engine ties snippet recall
-and loses all structure (0/10 headings, 0/8 table rows) at 4.7× the latency. A per-page rule that
+and loses all structure (0/10 headings, 0/8 table rows) at 4.7× the OCR-call latency (1.8× on
+job wall, where Convert dominates). A per-page rule that
 ever selects it therefore loses to the fixed VLM engine, and a rule that never selects it is the
 fixed VLM engine with more moving parts — the design's gate ("the router must beat both fixed
 engines on the aggregate") is not met, so `engine: router` is never enqueued in deployment.
