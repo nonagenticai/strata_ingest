@@ -609,6 +609,13 @@ async fn convert_pdf_windows(
             )
             .await?;
         windows += 1;
+        // A window that starts past the document's last page contributes nothing. docling
+        // labels it `failure` with a range-policy error (see `DoclingClient::convert`), so it
+        // must be dropped before the status/errors are folded in: a successful walk that ends
+        // on a window boundary must not report the book as failed.
+        if r.page_count == 0 && r.markdown.trim().is_empty() && r.status != "partial_success" {
+            break;
+        }
         if r.status != "success" {
             status = r.status.clone();
         }
