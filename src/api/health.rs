@@ -6,7 +6,9 @@
 //! `{"ocr", "vision", "transcribe"}` each `"unconfigured"` or
 //! `{"last_success", "last_error_class", "last_error_at"}` from [`ProviderHealth`]: the
 //! deployment's default providers only (`unconfigured` in production), never a tenant's
-//! registration. `metering`: `{"transport": "on"|"off", "pending", "oldest_pending_age_s"}`, the
+//! registration. `"ocr_engine"`: which built-in engine serves OCR when no provider does
+//! (`docling-vlm` + preset, or the in-pod docling `ocr_engine`), never a URL or a key.
+//! `metering`: `{"transport": "on"|"off", "pending", "oldest_pending_age_s"}`, the
 //! billing outbox backlog (undelivered cost events; `pending`/`oldest_pending_age_s` null when
 //! the DB could not be read). Dependency
 //! probes run concurrently, each bounded by [`CHECK_TIMEOUT`], and their result is cached for
@@ -146,6 +148,18 @@ pub async fn report(ctx: &Ctx, cache: &HealthCache) -> Value {
             json!("unconfigured")
         };
     }
+    // The OCR engine is deployment config, not a tenant default: report which engine serves pages
+    // that have no provider. No URL and no key — only what a reader needs to know it is deployed.
+    body["ocr_engine"] = match ctx.cfg.docling_vlm_url.as_deref() {
+        Some(_) => json!({
+            "engine": "docling-vlm",
+            "preset": ctx.cfg.docling_vlm_preset,
+        }),
+        None => json!({
+            "engine": "docling",
+            "ocr_engine": ctx.cfg.limits.docling_ocr_engine,
+        }),
+    };
     // The OCR engine router is deployment config, not a tenant default: report what was built.
     // No URL and no key — only what a reader needs to know the router is on and which tie-break.
     body["router"] = match ctx.cfg.router.as_ref() {

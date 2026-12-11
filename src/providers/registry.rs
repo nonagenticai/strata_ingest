@@ -357,6 +357,71 @@ const UNCONFIGURED: CapabilityView = CapabilityView {
     default: None,
 };
 
+/// The deployment's built-in OCR engines. OCR never depends on a tenant registration: since
+/// 2026-12-08 every page goes to the VLM docling-serve (granite-docling v2,
+/// `STRATA_INGEST_DOCLING_VLM_URL`) and born-digital conversion stays on the in-pod docling
+/// engine (`STRATA_INGEST_DOCLING_OCR_ENGINE`, `easyocr`). Reporting this as the OCR source keeps
+/// an unconfigured *provider* from reading as "OCR not deployed" (the agent platform's release
+/// readiness treats exactly `unconfigured` that way).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentOcr {
+    /// The VLM preset (`granite_docling_v2_500m`) when the host is configured.
+    pub vlm_preset: Option<String>,
+    /// The in-pod docling OCR engine.
+    pub sidecar_engine: String,
+}
+
+impl DeploymentOcr {
+    /// The view a tenant with no OCR registration sees: the deployment's engine, never a URL.
+    fn view(&self) -> CapabilityView {
+        CapabilityView {
+            source: "deployment",
+            from_store: None,
+            provider: None,
+            default: Some(DefaultView {
+                dialect: "docling".to_owned(),
+                model: self
+                    .vlm_preset
+                    .clone()
+                    .unwrap_or_else(|| self.sidecar_engine.clone()),
+            }),
+        }
+    }
+}
+
+/// The view of `cap` for a tenant: its own registration, else the dev default (a dev deployment
+/// only), else — OCR alone — the deployment's built-in engine.
+fn capability_view(
+    cap: Capability,
+    row: Option<&ProviderRow>,
+    default: Option<(String, String)>,
+    mode: Mode,
+    ocr: Option<&DeploymentOcr>,
+) -> CapabilityView {
+    if let Some(row) = row {
+        return CapabilityView {
+            source: "tenant",
+            from_store: None,
+            provider: Some(ProviderView::of(row)),
+            default: None,
+        };
+    }
+    if let Some((dialect, model)) = default.filter(|_| mode == Mode::Dev) {
+        return CapabilityView {
+            source: "default",
+            from_store: None,
+            provider: None,
+            default: Some(DefaultView { dialect, model }),
+        };
+    }
+    if cap == Capability::Ocr {
+        if let Some(ocr) = ocr {
+            return ocr.view();
+        }
+    }
+    UNCONFIGURED
+}
+
 /// `GET /api/stores/{id}/providers` (and the PUT / DELETE answer): per capability, which
 /// registration a job targeting this store (or a store under it) uses and its settings. Never a
 /// key.
@@ -381,6 +446,8 @@ pub struct Providers {
     cipher: Option<KeyCipher>,
     /// The dev defaults' clients, built once, by capability slot (`None` in production).
     defaults: [Option<LaneBox>; 3],
+    /// The deployment's built-in OCR engine, reported when the tenant registered none.
+    deployment_ocr: Option<DeploymentOcr>,
     /// `/health` reports the defaults only; a tenant's provider never shows there.
     pub health: Arc<ProviderHealth>,
     cache: Mutex<ClientCache>,
@@ -398,6 +465,7 @@ impl std::fmt::Debug for Providers {
             )
             .field("cipher", &self.cipher.is_some())
             .field("defaults", &self.defaults)
+            .field("deployment_ocr", &self.deployment_ocr)
             .finish_non_exhaustive()
     }
 }
@@ -489,6 +557,7 @@ impl Providers {
         pool: sqlx::PgPool,
         file: &ProvidersFile,
         provider_key: Option<&Secret>,
+        deployment_ocr: Option<DeploymentOcr>,
     ) -> Result<Self> {
         let health = Arc::new(ProviderHealth::default());
         let dev = file.mode == Mode::Dev;
@@ -508,6 +577,7 @@ impl Providers {
             allow_internal_provider_hosts: file.allow_internal_provider_hosts,
             cipher,
             defaults,
+            deployment_ocr,
             health,
             cache: Mutex::new(HashMap::new()),
             probe_timeout: PROBE_TIMEOUT,
@@ -671,29 +741,14 @@ impl Providers {
     pub async fn view(&self, tenant: Uuid) -> Result<ProvidersView> {
         let stored = rows::list(&self.pool, tenant).await?;
         let view = |cap: Capability| {
-            if let Some(row) = stored.iter().find(|r| r.capability == cap.as_str()) {
-                return CapabilityView {
-                    source: "tenant",
-                    from_store: None,
-                    provider: Some(ProviderView::of(row)),
-                    default: None,
-                };
-            }
+            let row = stored.iter().find(|r| r.capability == cap.as_str());
             let default = match &self.defaults[cap.slot()] {
                 Some(LaneBox(Lane::Ocr(r))) => Some((r.dialect.clone(), r.model.clone())),
                 Some(LaneBox(Lane::Vision(r))) => Some((r.dialect.clone(), r.model.clone())),
                 Some(LaneBox(Lane::Transcribe(r))) => Some((r.dialect.clone(), r.model.clone())),
                 None => None,
             };
-            match default {
-                Some((dialect, model)) if self.mode == Mode::Dev => CapabilityView {
-                    source: "default",
-                    from_store: None,
-                    provider: None,
-                    default: Some(DefaultView { dialect, model }),
-                },
-                _ => UNCONFIGURED,
-            }
+            capability_view(cap, row, default, self.mode, self.deployment_ocr.as_ref())
         };
         Ok(ProvidersView {
             ocr: view(Capability::Ocr),
@@ -1339,6 +1394,76 @@ mod tests {
         }
         let empty: PutProviders = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(empty.ocr.is_none() && empty.vision.is_none() && empty.transcribe.is_none());
+    }
+
+    #[test]
+    fn an_ocr_with_no_registration_reports_the_deployment_engine() {
+        let vlm = DeploymentOcr {
+            vlm_preset: Some("granite_docling_v2_500m".into()),
+            sidecar_engine: "easyocr".into(),
+        };
+        let v = capability_view(Capability::Ocr, None, None, Mode::Production, Some(&vlm));
+        assert_eq!(
+            serde_json::to_value(&v).unwrap(),
+            serde_json::json!({
+                "source": "deployment",
+                "dialect": "docling",
+                "model": "granite_docling_v2_500m",
+            })
+        );
+        // no VLM host: the in-pod docling engine is the truth
+        let sidecar = DeploymentOcr {
+            vlm_preset: None,
+            sidecar_engine: "easyocr".into(),
+        };
+        let v = capability_view(
+            Capability::Ocr,
+            None,
+            None,
+            Mode::Production,
+            Some(&sidecar),
+        );
+        assert_eq!(serde_json::to_value(&v).unwrap()["model"], "easyocr");
+        // the OCR engine says nothing about the other capabilities
+        let v = capability_view(Capability::Vision, None, None, Mode::Production, Some(&vlm));
+        assert_eq!(
+            serde_json::to_value(&v).unwrap(),
+            serde_json::json!({"source": "unconfigured"})
+        );
+        // a dev default still wins in a dev deployment
+        let v = capability_view(
+            Capability::Ocr,
+            None,
+            Some(("mistral".into(), "m".into())),
+            Mode::Dev,
+            Some(&vlm),
+        );
+        assert_eq!(serde_json::to_value(&v).unwrap()["source"], "default");
+        // and a tenant registration wins over both
+        let row = ProviderRow {
+            capability: Capability::Ocr.as_str().to_owned(),
+            base_url: "https://o.example".into(),
+            dialect: "mistral".into(),
+            model: "m".into(),
+            model_id: None,
+            regions: Vec::new(),
+            zdr: true,
+            timeout_ms: 1000,
+            concurrency: 1,
+            sealed_key: crate::providers::crypto::Sealed {
+                ciphertext: Vec::new(),
+                nonce: Vec::new(),
+            },
+            updated_at: DateTime::<Utc>::UNIX_EPOCH,
+        };
+        let v = capability_view(
+            Capability::Ocr,
+            Some(&row),
+            None,
+            Mode::Production,
+            Some(&vlm),
+        );
+        assert_eq!(serde_json::to_value(&v).unwrap()["source"], "tenant");
     }
 
     #[test]
