@@ -22,7 +22,7 @@ use crate::infra::storage::StorageClient;
 use crate::infra::strata::StrataClient;
 use crate::infra::webscraper::WebscraperClient;
 use crate::providers::ProviderHealth;
-use crate::providers::registry::Providers;
+use crate::providers::registry::{DeploymentOcr, Providers};
 
 pub use steps::{StepResult, run_step};
 
@@ -121,7 +121,18 @@ impl Ctx {
 
     /// Builds the clients from `cfg` on an existing pool (`cfg.database_url` is not used).
     pub fn with_pool(pool: PgPool, cfg: Config) -> Result<Ctx> {
-        let providers = Providers::new(pool.clone(), &cfg.providers, cfg.provider_key.as_ref())?;
+        let providers = Providers::new(
+            pool.clone(),
+            &cfg.providers,
+            cfg.provider_key.as_ref(),
+            Some(DeploymentOcr {
+                vlm_preset: cfg
+                    .docling_vlm_url
+                    .as_ref()
+                    .map(|_| cfg.docling_vlm_preset.clone()),
+                sidecar_engine: cfg.limits.docling_ocr_engine.clone(),
+            }),
+        )?;
         let router = match cfg.router.as_ref() {
             Some(r) => Some(Router::build(r)?),
             None => None,

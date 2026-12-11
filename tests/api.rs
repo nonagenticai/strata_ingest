@@ -2080,6 +2080,9 @@ async fn health_reports_provider_status() {
     }
     assert_eq!(v["status"], "ok");
     assert_eq!(v["vision"], "unconfigured");
+    // No VLM host in this fixture: the in-pod docling engine is reported as the OCR deployment.
+    assert_eq!(v["ocr_engine"]["engine"], "docling");
+    assert_eq!(v["ocr_engine"]["ocr_engine"], "easyocr");
     assert!(v["ocr"]["last_success"].is_string(), "{v}");
     assert_eq!(v["ocr"]["last_error_class"], "auth");
     assert_eq!(v["transcribe"]["last_success"], Value::Null);
@@ -2111,6 +2114,8 @@ async fn health_reports_provider_status() {
     }
     assert_eq!(v["status"], "degraded");
     assert_eq!(v["ocr"], "unconfigured");
+    // The provider block says no tenant/default provider; the engine block says OCR still runs.
+    assert_eq!(v["ocr_engine"]["engine"], "docling");
     // Cached: a second call is immediate.
     let t = Instant::now();
     e.http.get(format!("{url}/health")).send().await.unwrap();
