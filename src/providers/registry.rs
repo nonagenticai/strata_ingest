@@ -414,10 +414,10 @@ fn capability_view(
             default: Some(DefaultView { dialect, model }),
         };
     }
-    if cap == Capability::Ocr {
-        if let Some(ocr) = ocr {
-            return ocr.view();
-        }
+    if cap == Capability::Ocr
+        && let Some(ocr) = ocr
+    {
+        return ocr.view();
     }
     UNCONFIGURED
 }
