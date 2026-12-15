@@ -51,7 +51,9 @@ pub struct PageImage {
 /// What to ask the scraper for besides the markdown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScrapeOpts {
-    /// `download_images: true`: the page's images come back with their bytes.
+    /// `download_images: true`: the page's images come back with their bytes. A scraper that
+    /// refuses this flag as unsupported is asked once more without it (the page is scraped as
+    /// text, no image bytes).
     pub download_images: bool,
     /// `link_query` + `sort_links_by_score: true`: links ranked by relevance to this topic.
     pub link_query: Option<String>,
@@ -132,7 +134,10 @@ impl WebscraperClient {
     }
 
     /// [`scrape`](Self::scrape) with [`ScrapeOpts`]. An answer over `MAX_SCRAPE_RESPONSE_BYTES`
-    /// with images asked for is fetched once more without them (the page keeps its links).
+    /// with images asked for is fetched once more without them (the page keeps its links). A
+    /// scraper that refuses `download_images` as not served (HTTP 422 naming the flag, as
+    /// conveyor-research does since it has no image-byte store) is likewise asked once more
+    /// without it, so the page is still ingested as text instead of failing the whole job.
     pub async fn scrape_with(&self, url: &str, opts: &ScrapeOpts) -> Result<Scraped, StepError> {
         let mut req = json!({ "url": url, "scraper_type": "auto" });
         if let Some(q) = &opts.link_query {
@@ -142,9 +147,9 @@ impl WebscraperClient {
         let body = if opts.download_images {
             let mut with = req.clone();
             with["download_images"] = json!(true);
-            match self.post(&with).await? {
-                Some(b) => b,
-                None => {
+            match self.post(&with).await {
+                Ok(Some(b)) => b,
+                Ok(None) => {
                     tracing::warn!(
                         max = MAX_SCRAPE_RESPONSE_BYTES,
                         "webscraper answer with images is too large; scraping without images"
@@ -153,6 +158,16 @@ impl WebscraperClient {
                         .await?
                         .ok_or_else(|| too_large_answer(url))?
                 }
+                Err(e) if images_not_served(&e) => {
+                    tracing::warn!(
+                        code = %e.code,
+                        "webscraper refuses download_images; scraping without images"
+                    );
+                    self.post(&req)
+                        .await?
+                        .ok_or_else(|| too_large_answer(url))?
+                }
+                Err(e) => return Err(e),
             }
         } else {
             self.post(&req)
@@ -264,6 +279,15 @@ impl WebscraperClient {
                 .collect(),
         })
     }
+}
+
+/// The scraper's refusal of `download_images` as unsupported: `post` maps the HTTP 422 into
+/// `fetch_rejected` with the status and body in the message. Only that refusal earns the
+/// text-only retry; every other rejection is the page's own and is returned as it is.
+fn images_not_served(e: &StepError) -> bool {
+    e.code == "fetch_rejected"
+        && e.message.contains("webscraper status 422")
+        && e.message.contains("download_images")
 }
 
 fn too_large_answer(url: &str) -> StepError {

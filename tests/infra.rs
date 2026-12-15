@@ -24,7 +24,7 @@ use strata_ingest::infra::storage::{
     ScanVerdict, StorageClient, StorageError, StorageTimeouts, Uploaded,
 };
 use strata_ingest::infra::strata::{Origin, StrataClient};
-use strata_ingest::infra::webscraper::WebscraperClient;
+use strata_ingest::infra::webscraper::{ScrapeOpts, WebscraperClient};
 use strata_ingest::providers::ErrorClass;
 use strata_ingest::testutil::spawn;
 
@@ -895,6 +895,36 @@ async fn webscraper_fake(status: StatusCode, reply: Value) -> (String, Captured)
     (spawn(app).await, captured)
 }
 
+/// A fake that answers 422 with `refusal` when the request asks for `download_images` and a
+/// text page otherwise (the deployed conveyor-research's shape since it refuses the flag).
+async fn webscraper_refusing_images(refusal: Value) -> (String, Captured) {
+    let captured: Captured = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/api/scrape/url",
+            post(
+                |State((cap, refusal)): State<(Captured, Value)>,
+                 headers: HeaderMap,
+                 body: AxumBytes| async move {
+                    let wants_images = serde_json::from_slice::<Value>(&body)
+                        .ok()
+                        .is_some_and(|v| v["download_images"] == json!(true));
+                    cap.lock().await.push((headers, body.to_vec()));
+                    if wants_images {
+                        (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(refusal))
+                    } else {
+                        (
+                            StatusCode::OK,
+                            axum::Json(scraped(Some("# Text only\n\nbody"))),
+                        )
+                    }
+                },
+            ),
+        )
+        .with_state((captured.clone(), refusal));
+    (spawn(app).await, captured)
+}
+
 fn scraped(md: Option<&str>) -> Value {
     json!({
         "url": "https://example.com/a",
@@ -984,6 +1014,65 @@ async fn webscraper_sends_tenant_header_and_maps_markdown() {
             "{status}"
         );
     }
+}
+
+#[tokio::test]
+async fn webscraper_download_images_refusal_falls_back_without_images() {
+    // conveyor-research's live refusal (observed 2026-12-15): it serves no image bytes and
+    // refuses `download_images: true` with 422. The page must still come back as text.
+    let refusal = json!({"error": {
+        "code": "HTTP_422",
+        "message": "download_images: true requires the document store to keep image bytes (tier D-3); not served yet",
+        "status": 422
+    }});
+    let (url, cap) = webscraper_refusing_images(refusal).await;
+    let client = WebscraperClient::new(&url, None).unwrap();
+    let s = client
+        .scrape_with(
+            "https://example.com/a",
+            &ScrapeOpts {
+                download_images: true,
+                link_query: None,
+            },
+        )
+        .await
+        .expect("fallback scrape");
+    assert_eq!(s.markdown, "# Text only\n\nbody");
+
+    let cap = cap.lock().await;
+    assert_eq!(cap.len(), 2, "one refusal, then one text-only scrape");
+    let first: Value = serde_json::from_slice(&cap[0].1).unwrap();
+    assert_eq!(first["download_images"], json!(true));
+    let second: Value = serde_json::from_slice(&cap[1].1).unwrap();
+    assert_eq!(
+        second,
+        json!({"url": "https://example.com/a", "scraper_type": "auto"})
+    );
+}
+
+#[tokio::test]
+async fn webscraper_other_422_does_not_retry() {
+    let (url, cap) = webscraper_fake(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"detail": "url: blocked"}),
+    )
+    .await;
+    let client = WebscraperClient::new(&url, None).unwrap();
+    let e = client
+        .scrape_with(
+            "https://example.com/a",
+            &ScrapeOpts {
+                download_images: true,
+                link_query: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.class, e.code.as_str()),
+        (ErrorClass::InvalidRequest, "fetch_rejected")
+    );
+    assert_eq!(cap.lock().await.len(), 1, "an unrelated 422 is not retried");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
