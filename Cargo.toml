@@ -69,7 +69,7 @@ redis = { version = "1.7.1", default-features = false, features = ["tokio-comp",
 
 [dev-dependencies]
 strata-ingest = { path = ".", features = ["testutil"] }
-testcontainers-modules = { version = "0.15.0", features = ["postgres"] }
+testcontainers-modules = { version = "0.16.0", features = ["postgres"] }
 tower = { version = "0.5", features = ["util"] }
 # `atexit` removes the per-binary Postgres test container (statics are never dropped).
 libc = "0.2.190"
