@@ -555,3 +555,113 @@ async fn a_step_call_carries_the_effective_tenant_and_a_probe_does_not() {
         "a probe has no tenant to name"
     );
 }
+
+/// The ASR host's async job surface: `POST {base}/jobs` then `GET {base}/jobs/{id}`. The stored
+/// TranscriptionResponse is the same shape the verbose_json sync route answers, so segments,
+/// duration and usage read identically, and the sync route is never hit.
+#[tokio::test]
+async fn transcribe_uses_the_async_job_surface_when_present() {
+    use base64::Engine as _;
+    use std::sync::Mutex as StdMutex;
+
+    let recorded = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let submitted = Arc::new(StdMutex::new(Value::Null));
+    let transcript = serde_json::json!({
+        "backend": "whisper-rs",
+        "model": "m",
+        "language": "en",
+        "duration": 12.3,
+        "text": " Hello. Revenue grew twelve percent.",
+        "segments": [
+            {"id": 0, "start": 0.0, "end": 4.2, "text": " Hello.", "words": []},
+            {"id": 1, "start": 4.2, "end": 12.3, "text": " Revenue grew twelve percent.", "words": []}
+        ],
+        "usage": {"type": "duration", "seconds": 12.3}
+    });
+    let stored = serde_json::json!({
+        "status": 200,
+        "content_type": "application/json",
+        "body_base64": base64::engine::general_purpose::STANDARD
+            .encode(transcript.to_string().as_bytes()),
+    });
+    let rec_post = recorded.clone();
+    let sub_post = submitted.clone();
+    let rec_get = recorded.clone();
+    let app = Router::new()
+        .route(
+            "/v1/jobs",
+            post(
+                move |axum::Json(body): axum::Json<Value>| {
+                    let recorded = rec_post.clone();
+                    let submitted = sub_post.clone();
+                    async move {
+                        recorded
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .push("POST /v1/jobs".to_owned());
+                        *submitted.lock().unwrap_or_else(|poison| poison.into_inner()) = body;
+                        (
+                            StatusCode::ACCEPTED,
+                            axum::Json(serde_json::json!({
+                                "id": "job-1", "kind": "transcription", "status": "queued"
+                            })),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/jobs/{id}",
+            axum::routing::get(
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let recorded = rec_get.clone();
+                    let stored = stored.clone();
+                    async move {
+                        recorded
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .push(format!("GET /v1/jobs/{id}"));
+                        axum::Json(serde_json::json!({
+                            "id": id, "kind": "transcription", "status": "succeeded", "result": stored
+                        }))
+                    }
+                },
+            ),
+        );
+    let base = format!("{}/v1", spawn(app).await);
+    let client =
+        TranscribeClient::new(&cfg(&base, "openai", "whisper-1", "k-tr"), health()).unwrap();
+    let out = client
+        .transcribe(wav(1), "speech.wav", Some("en"))
+        .await
+        .expect("transcribe via jobs");
+    assert_eq!(out.segments.len(), 2);
+    assert_eq!(out.segments[1].start_s, 4.2);
+    assert_eq!(out.segments[1].text, " Revenue grew twelve percent.");
+    assert_eq!(
+        out.usage.units,
+        Some(13),
+        "12.3 s bills as 13 whole seconds"
+    );
+    assert_eq!(out.duration_s, Some(12.3));
+
+    assert_eq!(
+        *recorded.lock().unwrap_or_else(|poison| poison.into_inner()),
+        vec!["POST /v1/jobs".to_owned(), "GET /v1/jobs/job-1".to_owned()],
+        "the sync upload route is never called when the job surface answers"
+    );
+    let sent = submitted
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    assert_eq!(sent["kind"], "transcription", "{sent}");
+    assert_eq!(sent["input"]["filename"], "speech.wav", "{sent}");
+    assert_eq!(sent["input"]["language"], "en", "{sent}");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(
+            sent["input"]["audio_base64"]
+                .as_str()
+                .expect("audio_base64 is sent"),
+        )
+        .expect("audio_base64 decodes");
+    assert_eq!(decoded, wav(1).to_vec());
+}
