@@ -804,6 +804,8 @@ async fn step_past_its_deadline_is_retried_as_step_timeout() {
     assert_eq!(step_deadline(StepKind::Convert), Duration::from_secs(3600));
     assert_eq!(step_deadline(StepKind::Caption), Duration::from_secs(120));
     assert_eq!(step_deadline(StepKind::Scan), Duration::from_secs(300));
+    // Above the OCR host's 900 s sync/job ceiling and docling's 900 s max sync wait.
+    assert_eq!(step_deadline(StepKind::OcrPages), Duration::from_secs(1200));
 }
 
 /// A step queued behind a busy one-permit provider is served: the time it waits for the permit
