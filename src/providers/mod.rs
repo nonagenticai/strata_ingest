@@ -358,6 +358,54 @@ impl Http {
         &self.model
     }
 
+    /// The provider's configured total budget in milliseconds.
+    pub(crate) fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+
+    /// One raw HTTP exchange for protocol negotiation (the async-job surface): returns the
+    /// status, the `Retry-After` hint the status honours, and the capped body. Transport errors
+    /// become `ProviderError`; a non-2xx status is the caller's to classify.
+    pub(crate) async fn send_raw(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Body>,
+        effective_tenant: Option<Uuid>,
+        leg_timeout: Duration,
+    ) -> Result<(reqwest::StatusCode, Option<u64>, Vec<u8>), ProviderError> {
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.base_url))
+            .timeout(leg_timeout)
+            .header(AUTHORIZATION, self.auth.clone());
+        if let Some(tenant) = effective_tenant {
+            req = req.header(EFFECTIVE_TENANT_HEADER, tenant.to_string());
+        }
+        let req = match body {
+            Some(Body::Json(bytes)) => req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(bytes),
+            Some(Body::Multipart(form)) => req.multipart(form),
+            None => req,
+        };
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let mut err = self.transport(e);
+                // Mark a leg timeout so a poller can keep waiting inside its own budget.
+                if err.class == ErrorClass::Retryable && err.status.is_none() {
+                    err.status = Some(408);
+                }
+                return Err(err);
+            }
+        };
+        let status = resp.status();
+        let wait = retry_after(status.as_u16(), resp.headers());
+        let bytes = self.read_capped(resp).await?;
+        Ok((status, wait, bytes))
+    }
+
     /// A `ProviderError` from this provider; the message is scrubbed of the key and truncated.
     pub(crate) fn error(
         &self,
@@ -514,7 +562,7 @@ pub fn retry_after(status: u16, headers: &reqwest::header::HeaderMap) -> Option<
 
 /// The human-readable part of a provider error body: the contract's `error.message`, else the
 /// common `message` / `detail` fields, else the raw body.
-fn error_text(body: &[u8]) -> String {
+pub(crate) fn error_text(body: &[u8]) -> String {
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
         for ptr in ["/error/message", "/message", "/detail", "/error"] {
             if let Some(s) = v.pointer(ptr).and_then(|x| x.as_str()) {

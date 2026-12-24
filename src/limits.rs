@@ -95,7 +95,11 @@ pub const MAX_RELEASE_REFUNDS: i32 = 3;
 /// scales the ceiling with the window count so a slow window always fails as the classified
 /// docling timeout instead of killing the step mid-walk (`step_timeout`).
 pub const STEP_DEADLINE_CONVERT_S: u64 = 3600;
-pub const STEP_DEADLINE_OCR_PAGES_S: u64 = 600;
+/// Must cover the OCR host's 900 s overall sync/job deadline (mlx-inference-server
+/// OCR_REQUEST_TIMEOUT_SECS) and docling-serve's 900 s DOCLING_SERVE_MAX_SYNC_WAIT, plus 300 s
+/// for upload, slot wait and polling; the old 600 s cut a valid 900 s host call mid-flight
+/// (the docling client timeout is 1800 s, above both). Still under SLOT_WAIT_MAX_S.
+pub const STEP_DEADLINE_OCR_PAGES_S: u64 = 1200;
 pub const STEP_DEADLINE_CAPTION_S: u64 = 120;
 pub const STEP_DEADLINE_TRANSCRIBE_SEGMENT_S: u64 = 600;
 pub const STEP_DEADLINE_DELIVER_S: u64 = 300;
