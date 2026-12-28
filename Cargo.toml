@@ -58,7 +58,7 @@ zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
 # api / datatable sources (src/sources): CSV rows, XLSX sheets (zip + quick-xml; calamine needs
 # zip ^8.6, whose releases are all yanked).
 csv = "1.4.0"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 # Gzipped sitemaps (`.xml.gz`); already in the tree via zip's deflate, same backend (zlib-rs).
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 # Tenant provider keys at rest (AES-256-GCM, key from STRATA_INGEST_PROVIDER_KEY): same crate and
