@@ -4,12 +4,13 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::Path;
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -2654,4 +2655,219 @@ async fn status_check_migrations_tolerate_a_renamed_check() {
         .execute(pool)
         .await;
     assert!(bogus.is_err(), "the new check is in force");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tenant providers: an unchanged registration is kept without a live probe
+
+/// A tenant's provider (vision and transcribe) that counts its calls and can start refusing them.
+#[derive(Default)]
+struct ProviderMock {
+    calls: AtomicUsize,
+    expired: AtomicBool,
+}
+
+impl ProviderMock {
+    fn answer(&self, body: &'static str) -> (StatusCode, &'static str) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.expired.load(Ordering::SeqCst) {
+            (StatusCode::UNAUTHORIZED, "{}")
+        } else {
+            (StatusCode::OK, body)
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+    fn expire(&self) {
+        self.expired.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The mock and its `base_url`. It has no job route, so transcribe uses the upload route.
+async fn provider_mock() -> (String, Arc<ProviderMock>) {
+    let m = Arc::new(ProviderMock::default());
+    let (v, t) = (m.clone(), m.clone());
+    let app =
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    v.answer(include_str!("fixtures/providers/openai_chat.json"))
+                }),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                post(move || async move {
+                    t.answer(include_str!(
+                        "fixtures/providers/openai_transcribe_verbose.json"
+                    ))
+                }),
+            );
+    (format!("{}/v1", spawn(app).await), m)
+}
+
+/// Lets a tenant register the loopback mocks, with a sealing key.
+fn local_providers(cfg: &mut Config) {
+    use base64::Engine as _;
+    cfg.providers.allow_internal_provider_hosts = true;
+    cfg.provider_key = Some(Secret::new(
+        base64::engine::general_purpose::STANDARD.encode([5u8; 32]),
+    ));
+}
+
+fn registration(base_url: &str, model: &str, key: Option<&str>) -> Value {
+    let mut v = json!({
+        "base_url": base_url, "dialect": "openai", "model": model, "regions": ["eu"], "zdr": true
+    });
+    if let Some(k) = key {
+        v["api_key"] = json!(k);
+    }
+    v
+}
+
+impl Env {
+    async fn put_providers(&self, body: Value) -> (StatusCode, Value) {
+        let r = self
+            .req(reqwest::Method::PUT, "/api/tenant/providers", TOKEN_A)
+            .json(&body)
+            .send()
+            .await
+            .expect("send");
+        status_json(r).await
+    }
+
+    async fn providers(&self) -> Value {
+        let (s, v) = self
+            .call(reqwest::Method::GET, "/api/tenant/providers", TOKEN_A)
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    }
+}
+
+#[tokio::test]
+async fn an_unchanged_failing_provider_does_not_block_a_changed_or_deleted_sibling() {
+    const KEY: &str = "sk-expires-soon";
+    let e = env_with(local_providers).await;
+    let (a_url, a) = provider_mock().await;
+    let (b_url, b) = provider_mock().await;
+    let (s, v) = e
+        .put_providers(json!({
+            "vision": registration(&a_url, "v", Some(KEY)),
+            "transcribe": registration(&b_url, "t", Some("sk-b")),
+        }))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    a.expire();
+    let calls = a.calls();
+
+    // a changed sibling, with the unchanged key left out and then repeated
+    for (key, model) in [(None, "t-2"), (Some(KEY), "t-3")] {
+        let probes = b.calls();
+        let (s, v) = e
+            .put_providers(json!({
+                "vision": registration(&a_url, "v", key),
+                "transcribe": registration(&b_url, model, None),
+            }))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["transcribe"]["model"], model, "{v}");
+        assert_eq!(b.calls(), probes + 1, "the changed one is probed");
+        assert_eq!(v["vision"]["model"], "v", "{v}");
+        assert_eq!(v["vision"]["base_url"], a_url.as_str(), "{v}");
+    }
+
+    // a deleted sibling
+    let (s, v) = e
+        .put_providers(json!({"vision": registration(&a_url, "v", None)}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["transcribe"]["source"], "unconfigured", "{v}");
+    assert_eq!(v["vision"]["source"], "tenant", "{v}");
+    assert_eq!(a.calls(), calls, "the unchanged provider is not called");
+
+    // the kept row still holds the key it was registered with
+    let row = strata_ingest::db::providers::get(&e.db.pool, tenant_a(), Capability::Vision)
+        .await
+        .unwrap()
+        .expect("the vision row");
+    let cipher = strata_ingest::providers::crypto::KeyCipher::from_base64(
+        e.ctx.cfg.provider_key.as_ref().unwrap().expose(),
+    )
+    .unwrap();
+    let key = cipher
+        .open(tenant_a(), Capability::Vision, &row.sealed_key)
+        .unwrap();
+    assert_eq!(key.expose(), KEY);
+}
+
+/// Any difference from the stored registration brings the probe back, and its failure still
+/// rejects the whole PUT.
+#[tokio::test]
+async fn a_changed_provider_is_probed_and_refused_on_failure() {
+    let e = env_with(local_providers).await;
+    let (a_url, a) = provider_mock().await;
+    let (moved_url, moved) = provider_mock().await;
+    let (b_url, _b) = provider_mock().await;
+    let base = registration(&a_url, "v", Some("sk-first"));
+    let (s, v) = e
+        .put_providers(json!({
+            "vision": base,
+            "transcribe": registration(&b_url, "t", Some("sk-b")),
+        }))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let before = e.providers().await;
+    a.expire();
+    moved.expire();
+
+    for (field, value) in [
+        ("base_url", json!(moved_url)),
+        ("model", json!("v-2")),
+        ("api_key", json!("sk-second")),
+        ("model_id", json!("v@1")),
+        ("regions", json!(["eu", "us"])),
+        ("timeout_ms", json!(5000)),
+        ("concurrency", json!(3)),
+    ] {
+        let mut vision = base.clone();
+        vision[field] = value;
+        let calls = a.calls() + moved.calls();
+        let (s, v) = e.put_providers(json!({ "vision": vision })).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{field} -> {v}");
+        assert_error(&v, "probe_failed");
+        assert_eq!(a.calls() + moved.calls(), calls + 1, "{field}: one probe");
+        assert_eq!(e.providers().await, before, "{field}: nothing stored");
+    }
+}
+
+/// The host rules are checked on every PUT, also for a registration that did not change: one on a
+/// host this deployment no longer allows is refused, and nothing is called or stored.
+#[tokio::test]
+async fn an_unchanged_provider_on_a_host_no_longer_allowed_is_refused() {
+    let mut e = env_with(local_providers).await;
+    let (url, m) = provider_mock().await;
+    let (s, v) = e
+        .put_providers(json!({
+            "vision": registration(&url, "v", Some("sk-a")),
+            "transcribe": registration(&url, "t", Some("sk-a")),
+        }))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let before = e.providers().await;
+    let calls = m.calls();
+
+    // the same database behind a deployment with the SSRF guard on
+    let mut cfg = (*e.ctx.cfg).clone();
+    cfg.providers.allow_internal_provider_hosts = false;
+    let ctx = Arc::new(Ctx::with_pool(e.db.pool.clone(), cfg).unwrap());
+    e.url = spawn(strata_ingest::api::router_with(ctx, ApiOpts::default())).await;
+    let (s, v) = e
+        .put_providers(json!({"vision": registration(&url, "v", None)}))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_error(&v, "provider_host_not_allowed");
+    assert_eq!(m.calls(), calls, "no provider is called");
+    assert_eq!(e.providers().await, before, "the sibling is not removed");
 }

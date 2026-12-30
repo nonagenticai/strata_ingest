@@ -565,7 +565,8 @@ pub async fn get_tenant_providers(
 
 /// `PUT /api/tenant/providers`: replaces the tenant's provider set (a capability left out or
 /// `null` is removed). Validated against the deployment (region, zdr, dialects, SSRF host rules)
-/// and probed live; 422 with a specific `error.code` otherwise. Answers the stored view.
+/// and, when new or changed, probed live; 422 with a specific `error.code` otherwise. Answers the
+/// stored view.
 pub async fn put_tenant_providers(
     State(s): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
