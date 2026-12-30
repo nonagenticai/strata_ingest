@@ -106,6 +106,19 @@ pub fn default_billing(base_url: &str, dialect: &str) -> (Funding, String) {
     (Funding::LocalGpu, name)
 }
 
+/// `true` for a tenant registration of the platform's inference-router
+/// (`https://api.nonagentic.ai/inference-router/...`): it bills the call to the licence token the
+/// call carries, so an event from here would count the same tokens twice. The gateway's other
+/// services count requests, not tokens, and keep their event (as strata_rag does).
+pub fn meters_itself(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.port().is_none()
+            && u.host_str() == Some("api.nonagentic.ai")
+            && u.path_segments().and_then(|mut s| s.next()) == Some("inference-router")
+    })
+}
+
 fn is_global(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -848,6 +861,27 @@ mod tests {
         assert_eq!(x["usage_unknown"], true, "{x}");
         assert_eq!(ev["input_tokens"], "0");
         assert!(!ev.contains_key("cost_usd"), "no cost when unknown");
+    }
+
+    #[test]
+    fn only_the_platform_inference_router_meters_itself() {
+        for (url, want) in [
+            ("https://api.nonagentic.ai/inference-router/v1", true),
+            ("https://api.nonagentic.ai/inference-router", true),
+            ("https://api.nonagentic.ai/vllm/v1", false),
+            ("https://api.nonagentic.ai/inference-router-x/v1", false),
+            (
+                "https://api.nonagentic.ai.evil.com/inference-router/v1",
+                false,
+            ),
+            ("https://xapi.nonagentic.ai/inference-router/v1", false),
+            ("http://api.nonagentic.ai/inference-router/v1", false),
+            ("https://api.nonagentic.ai:8443/inference-router/v1", false),
+            ("https://api.mistral.ai/v1", false),
+            ("not a url", false),
+        ] {
+            assert_eq!(meters_itself(url), want, "{url}");
+        }
     }
 
     #[test]

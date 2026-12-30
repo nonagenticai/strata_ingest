@@ -2496,9 +2496,10 @@ fn metered<T>(pcfg: &Resolved<T>, usage: Usage) -> StepOutput {
     }
 }
 
-/// The billing view of a provider call that returned after `latency` (`metering::Meter`).
-fn meter<T>(pcfg: &Resolved<T>, cap: Capability, usage: Usage, latency: Duration) -> Meter {
-    Meter {
+/// The billing view of a provider call that returned after `latency` (`metering::Meter`); `None`
+/// when the endpoint meters the call itself.
+fn meter<T>(pcfg: &Resolved<T>, cap: Capability, usage: Usage, latency: Duration) -> Option<Meter> {
+    (!pcfg.metered_upstream).then(|| Meter {
         capability: cap,
         provider: pcfg.billing_provider.clone(),
         model: pcfg.model.clone(),
@@ -2507,7 +2508,7 @@ fn meter<T>(pcfg: &Resolved<T>, cap: Capability, usage: Usage, latency: Duration
         cost_micros: usage.cost_micros(pcfg.price_micros_per_unit),
         latency_ms: u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
         at: chrono::Utc::now(),
-    }
+    })
 }
 
 /// Records a paid provider call's cost event (`metering::record_with_retry`: its own
@@ -2516,8 +2517,9 @@ fn meter<T>(pcfg: &Resolved<T>, cap: Capability, usage: Usage, latency: Duration
 /// BEFORE the first try and taken back only once a try succeeded, so a run aborted mid-retry
 /// (shutdown grace, step deadline, lost lease) is still settled by the worker. When every try
 /// failed it stays parked: the worker writes it in the completion transaction, or tries once more
-/// and logs it as lost when the step does not complete.
-async fn record_paid(ctx: &Ctx, step: &ClaimedStep, m: Meter) {
+/// and logs it as lost when the step does not complete. `None`: nothing to record ([`meter`]).
+async fn record_paid(ctx: &Ctx, step: &ClaimedStep, m: Option<Meter>) {
+    let Some(m) = m else { return };
     ctx.unrecorded.put(step, m.clone());
     match crate::metering::record_with_retry(&ctx.pool, step, &m).await {
         Ok(()) => {

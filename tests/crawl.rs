@@ -292,6 +292,7 @@ async fn env(scraper: Scraper, max_attempts: i32) -> Env {
             region: Region::Eu,
             mode: Mode::Dev,
             allow_internal_provider_hosts: false,
+            policy: Default::default(),
             ocr: None,
             vision: None,
             transcribe: None,

@@ -129,6 +129,7 @@ fn config(db: &TestDb, storage: &FakeStorage, docling: &str, strata: &str) -> Co
             region: Region::Eu,
             mode: Mode::Dev,
             allow_internal_provider_hosts: false,
+            policy: Default::default(),
             ocr: None,
             vision: None,
             transcribe: None,

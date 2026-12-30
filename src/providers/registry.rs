@@ -36,8 +36,8 @@ use crate::config::{
 use crate::db::providers::{self as rows, NewProviderRow, ProviderRow};
 use crate::db::store_providers as srows;
 use crate::error::{IngestError, Result};
-use crate::metering::{Funding, default_billing};
-use crate::netguard::{self, ProviderUrlError};
+use crate::metering::{Funding, default_billing, meters_itself};
+use crate::netguard::{self, HostGuard, ProviderUrlError, TrustedHosts};
 
 /// Upper bound for one registration probe (connect + one minimal call).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -65,6 +65,8 @@ pub struct Resolved<T> {
     /// Who pays and the billing `provider` name (`metering`).
     pub funding: Funding,
     pub billing_provider: String,
+    /// The endpoint meters the call itself ([`meters_itself`]): no cost event from here.
+    pub metered_upstream: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -78,7 +80,7 @@ enum Lane {
 pub trait Kind: Sized {
     const CAP: Capability;
     #[doc(hidden)]
-    fn build(cfg: &ProviderCfg, health: Arc<ProviderHealth>, guarded: bool) -> Result<Self>;
+    fn build(cfg: &ProviderCfg, health: Arc<ProviderHealth>, guard: &HostGuard) -> Result<Self>;
     #[doc(hidden)]
     fn lane(r: Arc<Resolved<Self>>) -> LaneBox;
     #[doc(hidden)]
@@ -96,13 +98,9 @@ macro_rules! kind {
             fn build(
                 cfg: &ProviderCfg,
                 health: Arc<ProviderHealth>,
-                guarded: bool,
+                guard: &HostGuard,
             ) -> Result<Self> {
-                if guarded {
-                    <$t>::guarded(cfg, health)
-                } else {
-                    <$t>::new(cfg, health)
-                }
+                <$t>::with_guard(cfg, health, guard)
             }
             fn lane(r: Arc<Resolved<Self>>) -> LaneBox {
                 LaneBox(Lane::$cap(r))
@@ -443,6 +441,7 @@ pub struct Providers {
     region: Region,
     mode: Mode,
     allow_internal_provider_hosts: bool,
+    trusted_provider_hosts: TrustedHosts,
     cipher: Option<KeyCipher>,
     /// The dev defaults' clients, built once, by capability slot (`None` in production).
     defaults: [Option<LaneBox>; 3],
@@ -463,6 +462,7 @@ impl std::fmt::Debug for Providers {
                 "allow_internal_provider_hosts",
                 &self.allow_internal_provider_hosts,
             )
+            .field("trusted_provider_hosts", &self.trusted_provider_hosts)
             .field("cipher", &self.cipher.is_some())
             .field("defaults", &self.defaults)
             .field("deployment_ocr", &self.deployment_ocr)
@@ -475,7 +475,7 @@ fn default_lane<T: Kind>(
     health: &Arc<ProviderHealth>,
 ) -> Result<Option<LaneBox>> {
     cfg.map(|c| {
-        let client = T::build(c, health.clone(), false)?;
+        let client = T::build(c, health.clone(), &HostGuard::Off)?;
         let (funding, billing_provider) = default_billing(&c.base_url, &c.dialect);
         Ok(T::lane(Arc::new(Resolved {
             client: Limited::new(client, c.concurrency, c.rpm),
@@ -485,6 +485,7 @@ fn default_lane<T: Kind>(
             source: Source::Default,
             funding,
             billing_provider,
+            metered_upstream: false,
         })))
     })
     .transpose()
@@ -498,7 +499,7 @@ pub fn operator_lane<T: Kind>(
     cfg: &ProviderCfg,
     health: Arc<ProviderHealth>,
 ) -> Result<Arc<Resolved<T>>> {
-    let client = T::build(cfg, health, false)?;
+    let client = T::build(cfg, health, &HostGuard::Off)?;
     let (funding, billing_provider) = default_billing(&cfg.base_url, &cfg.dialect);
     Ok(Arc::new(Resolved {
         client: Limited::new(client, cfg.concurrency, cfg.rpm),
@@ -508,6 +509,7 @@ pub fn operator_lane<T: Kind>(
         source: Source::Default,
         funding,
         billing_provider,
+        metered_upstream: false,
     }))
 }
 
@@ -575,6 +577,7 @@ impl Providers {
             region: file.region,
             mode: file.mode,
             allow_internal_provider_hosts: file.allow_internal_provider_hosts,
+            trusted_provider_hosts: file.policy.trusted_provider_hosts.clone(),
             cipher,
             defaults,
             deployment_ocr,
@@ -633,6 +636,15 @@ impl Providers {
     /// Tenant registrations are under the SSRF guard unless the dev-only flag lifts it.
     fn guarded(&self) -> bool {
         !self.allow_internal_provider_hosts
+    }
+
+    /// [`Self::guarded`] as the clients take it, with the policy's trusted hosts.
+    fn guard(&self) -> HostGuard {
+        if self.guarded() {
+            HostGuard::On(self.trusted_provider_hosts.clone())
+        } else {
+            HostGuard::Off
+        }
     }
 
     fn cipher(&self) -> Result<&KeyCipher> {
@@ -713,7 +725,7 @@ impl Providers {
         };
         let cfg = cfg_of(&row, key_secret);
         // a tenant's calls never show on the deployment's /health
-        let client = T::build(&cfg, Arc::new(ProviderHealth::default()), self.guarded())?;
+        let client = T::build(&cfg, Arc::new(ProviderHealth::default()), &self.guard())?;
         let resolved = Arc::new(Resolved {
             client: Limited::new(client, cfg.concurrency, None),
             dialect: row.dialect.clone(),
@@ -726,6 +738,7 @@ impl Providers {
             },
             funding: Funding::TenantByo,
             billing_provider: row.dialect.clone(),
+            metered_upstream: meters_itself(&row.base_url),
         });
         let mut cache = lock(&self.cache);
         // a newer version cached by a concurrent step wins
@@ -905,8 +918,8 @@ impl Providers {
             let Some(input) = input else { continue };
             let spec = input.into_spec();
             validate(cap, &spec, self.region)?;
-            if self.guarded() {
-                netguard::check_provider_registration(&spec.base_url)
+            if let HostGuard::On(trusted) = self.guard() {
+                netguard::check_provider_registration(&spec.base_url, &trusted)
                     .await
                     .map_err(|e| url_rejection(cap, e))?;
             }
@@ -941,7 +954,7 @@ impl Providers {
     /// `invalid_provider`. Records no metering event (no step, no cost: the probe is not a
     /// tenant's use; strata spec §7).
     async fn probe_call(&self, cap: Capability, cfg: ProviderCfg) -> Result<Option<&'static str>> {
-        let guarded = self.guarded();
+        let guard = self.guard();
         let health = Arc::new(ProviderHealth::default());
         let call = async {
             let built = |e: IngestError| match e {
@@ -950,7 +963,7 @@ impl Providers {
             };
             match cap {
                 Capability::Ocr => {
-                    let c = OcrClient::build(&cfg, health, guarded).map_err(built)?;
+                    let c = OcrClient::build(&cfg, health, &guard).map_err(built)?;
                     c.ocr(OcrInput {
                         bytes: Bytes::from(probe_png()),
                         mime: "image/png".to_string(),
@@ -961,14 +974,14 @@ impl Providers {
                     .map_err(Probe::Call)
                 }
                 Capability::Vision => {
-                    let c = VisionClient::build(&cfg, health, guarded).map_err(built)?;
+                    let c = VisionClient::build(&cfg, health, &guard).map_err(built)?;
                     c.caption(&probe_png(), "image/png")
                         .await
                         .map(drop)
                         .map_err(Probe::Call)
                 }
                 Capability::Transcribe => {
-                    let c = TranscribeClient::build(&cfg, health, guarded).map_err(built)?;
+                    let c = TranscribeClient::build(&cfg, health, &guard).map_err(built)?;
                     c.transcribe(Bytes::from(probe_wav()), "probe.wav", None)
                         .await
                         .map(drop)
@@ -1027,8 +1040,8 @@ impl Providers {
         }
         .into_spec();
         validate(cap, &spec, self.region)?;
-        if self.guarded() {
-            netguard::check_provider_registration(&spec.base_url)
+        if let HostGuard::On(trusted) = self.guard() {
+            netguard::check_provider_registration(&spec.base_url, &trusted)
                 .await
                 .map_err(|e| url_rejection(cap, e))?;
         }

@@ -418,6 +418,7 @@ fn config(db: &TestDb, storage: &FakeStorage, webscraper: &str, strata: &str) ->
             region: Region::Eu,
             mode: Mode::Dev,
             allow_internal_provider_hosts: false,
+            policy: Default::default(),
             ocr: None,
             vision: None,
             transcribe: None,

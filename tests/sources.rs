@@ -284,6 +284,7 @@ async fn env_with(tweak: impl FnOnce(&mut FetchOpts)) -> Env {
             region: Region::Eu,
             mode: Mode::Dev,
             allow_internal_provider_hosts: false,
+            policy: Default::default(),
             ocr: None,
             vision: None,
             transcribe: None,
