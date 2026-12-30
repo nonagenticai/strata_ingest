@@ -770,16 +770,31 @@ impl Providers {
         })
     }
 
-    /// Replaces `tenant`'s whole set: validate, SSRF-check, resolve kept keys, probe each live
-    /// (concurrently, ≤ [`PROBE_TIMEOUT`]), then write all rows in one transaction.
+    /// Replaces `tenant`'s whole set: validate, SSRF-check, resolve kept keys, probe each new or
+    /// changed entry live (concurrently, ≤ [`PROBE_TIMEOUT`]), then write all rows in one
+    /// transaction. An entry identical to its stored row is not probed: a provider that is down
+    /// must not block a change to, or the removal of, the others.
     pub async fn replace(&self, tenant: Uuid, body: PutProviders) -> Result<ProvidersView> {
         let cipher = self.cipher()?;
         let stored = rows::list(&self.pool, tenant).await?;
         let set = self
-            .prepare(body, |cap, spec| {
-                let row = kept_row(cap, spec, &stored)?;
-                cipher.open(tenant, cap, &row.sealed_key)
-            })
+            .prepare(
+                body,
+                |cap, spec| {
+                    let row = kept_row(cap, spec, &stored)?;
+                    cipher.open(tenant, cap, &row.sealed_key)
+                },
+                |cap, spec, key| {
+                    // a stored key that does not open counts as changed: a new key repairs the row
+                    stored.iter().any(|row| {
+                        row.capability == cap.as_str()
+                            && same_settings(spec, row)
+                            && cipher
+                                .open(tenant, cap, &row.sealed_key)
+                                .is_ok_and(|k| k.expose() == key.expose())
+                    })
+                },
+            )
             .await?;
         let sealed = set
             .iter()
@@ -850,8 +865,9 @@ impl Providers {
     }
 
     /// Replaces `store`'s own set (a capability left out or `null` is removed: the store then
-    /// inherits it). Same rules, kept-key rule (the store's own row, same `base_url`) and live
-    /// probe as [`Providers::replace`]; written in one transaction. Answers the store view.
+    /// inherits it). Same rules and kept-key rule (the store's own row, same `base_url`) as
+    /// [`Providers::replace`], but every entry is probed live, changed or not; written in one
+    /// transaction. Answers the store view.
     pub async fn replace_store(
         &self,
         tenant: Uuid,
@@ -866,10 +882,14 @@ impl Providers {
             .map(|(_, r)| r)
             .collect();
         let set = self
-            .prepare(body, |cap, spec| {
-                let row = kept_row(cap, spec, &stored)?;
-                cipher.open_store(tenant, store, cap, &row.sealed_key)
-            })
+            .prepare(
+                body,
+                |cap, spec| {
+                    let row = kept_row(cap, spec, &stored)?;
+                    cipher.open_store(tenant, store, cap, &row.sealed_key)
+                },
+                |_, _, _| false,
+            )
             .await?;
         let sealed = set
             .iter()
@@ -903,11 +923,13 @@ impl Providers {
 
     /// A PUT body under every registration rule: validated, SSRF-checked, the kept key resolved
     /// by `kept` for a capability without `api_key`, then every entry probed live (concurrently,
-    /// ≤ [`PROBE_TIMEOUT`]). Nothing is written.
+    /// ≤ [`PROBE_TIMEOUT`]) unless `unchanged` says it is already stored as is. Nothing is
+    /// written.
     async fn prepare(
         &self,
         body: PutProviders,
         kept: impl Fn(Capability, &TenantSpec) -> Result<Secret>,
+        unchanged: impl Fn(Capability, &TenantSpec, &Secret) -> bool,
     ) -> Result<Vec<(Capability, TenantSpec, Secret)>> {
         let mut set: Vec<(Capability, TenantSpec, Secret)> = Vec::new();
         for (cap, input) in [
@@ -931,6 +953,7 @@ impl Providers {
         }
         futures::future::try_join_all(
             set.iter()
+                .filter(|(cap, spec, key)| !unchanged(*cap, spec, key))
                 .map(|(cap, spec, key)| self.probe(*cap, spec_cfg(spec, key.clone()))),
         )
         .await?;
@@ -1132,6 +1155,30 @@ fn kept_row<'a>(
         ));
     }
     Ok(row)
+}
+
+/// Whether `spec` equals the stored `row` in every setting (the key is compared by the caller).
+/// Destructured, so a new field cannot be left out.
+fn same_settings(spec: &TenantSpec, row: &ProviderRow) -> bool {
+    let TenantSpec {
+        base_url,
+        dialect,
+        model,
+        model_id,
+        regions,
+        zdr,
+        timeout_ms,
+        concurrency,
+        api_key: _,
+    } = spec;
+    *base_url == row.base_url
+        && *dialect == row.dialect
+        && *model == row.model
+        && *model_id == row.model_id
+        && *regions == row.regions
+        && *zdr == row.zdr
+        && u64::try_from(row.timeout_ms) == Ok(*timeout_ms)
+        && usize::try_from(row.concurrency) == Ok(*concurrency)
 }
 
 fn new_row<'a>(spec: &'a TenantSpec, sealed: &'a super::crypto::Sealed) -> NewProviderRow<'a> {

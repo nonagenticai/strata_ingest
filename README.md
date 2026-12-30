@@ -241,6 +241,9 @@ Each tenant registers its own commercial providers (care-bus provisions them). `
   the message names the error class only: `auth`, `not_found`, `retryable`, `invalid_request`, `timeout`,
   `unreachable`). `503 provider_key_unconfigured` when `STRATA_INGEST_PROVIDER_KEY` is unset. A malformed body is
   `400 bad_request`. Errors use the standard `{"error":{"code","message"}}` envelope.
+- A registration identical to the stored one (every setting, and `api_key` omitted or the same key) is kept without
+  the live call, so a provider that is down or whose key expired does not block a change to, or the removal of,
+  another capability. All other rules, the SSRF guard included, still apply to it.
 - `base_url` is parsed with `url::Url` (reqwest's parser) and accepted only in canonical form (no backslash,
   whitespace, control characters, userinfo, query or fragment; `url.as_str()` equal to the input), never normalised.
 - SSRF guard (unless the dev-only `allow_internal_provider_hosts = true`): `https` only; no IP literal in a
@@ -277,8 +280,8 @@ or URL. `422` codes as the PUT's, plus `unknown_capability`; a malformed body is
 ### Store providers (`/api/stores/{id}/providers`, owner ruling D92 — same contract as strata_rag's)
 A job's ocr / vision / transcribe models can be pinned per **target store** (the job's `store_id`, a strata store),
 so each agent job binds its own knowledge stores to its own models. Migration `0008_store_providers.sql`.
-- `PUT /api/stores/{id}/providers` — body, defaults, validation, SSRF guard, live probe and `422` codes exactly as
-  `PUT /api/tenant/providers`. Replaces the store's own set: a capability `null` or left out is removed (the store
+- `PUT /api/stores/{id}/providers` — body, defaults, validation, SSRF guard and `422` codes exactly as
+  `PUT /api/tenant/providers`, with a live probe of every registration, changed or not. Replaces the store's own set: a capability `null` or left out is removed (the store
   inherits it again). The kept-key rule uses the store's own row (same `base_url`); a tenant key is never reused.
 - `GET /api/stores/{id}/providers` → `{"store_id", "ocr", "vision", "transcribe"}`; per capability `source` =
   `store` | `ancestor` (+ `from_store`) | `tenant` | `default` | `unconfigured`, with the same fields as the tenant

@@ -126,8 +126,9 @@ pub async fn get_store_providers(
 }
 
 /// `PUT /api/stores/{id}/providers`: replaces the store's own registrations (a capability left
-/// out or `null` is removed: the store inherits it again). Same body, validation, SSRF guard,
-/// kept-key rule and live probe as `PUT /api/tenant/providers`. Answers the store view.
+/// out or `null` is removed: the store inherits it again). Same body, validation, SSRF guard
+/// and kept-key rule as `PUT /api/tenant/providers`; every registration is probed live, changed or
+/// not. Answers the store view.
 pub async fn put_store_providers(
     State(s): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
