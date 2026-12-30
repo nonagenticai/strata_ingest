@@ -248,6 +248,12 @@ Each tenant registers its own commercial providers (care-bus provisions them). `
   in IPv6, Teredo, …), no dotless / `.internal` / `.local` / `.svc` / `.cluster.local` / numeric host; every resolved
   address public; tenant clients resolve through a filtering resolver (DNS rebinding), follow no redirects and ignore
   proxy env. `providers.toml` defaults are operator-set and exempt.
+- `policy.trusted_provider_hosts` (default empty) lists hosts, such as the platform's own API gateway, that a tenant
+  may register although they resolve to a private (10/8, 172.16/12, 192.168/16, fc00::/7) or CGNAT (100.64/10)
+  address. It lifts only that one rule, only for `https` on the default port, and only for the exact name: a
+  subdomain, a trailing dot, another port or another name with the same address is refused, at registration and at
+  connect time. Loopback, link-local, metadata and unspecified addresses stay refused. An entry is one lowercase DNS
+  name; a scheme, port, path, wildcard, uppercase letter, IP address, single label or internal name is a startup error.
 - `GET` (and the PUT answer): per capability `source` = `tenant` | `default` | `unconfigured`; a registration adds
   `base_url, dialect, model, model_id, regions, zdr, timeout_ms, concurrency, has_api_key, updated_at`, a dev default
   only `dialect, model`. No response or log carries a key.
@@ -400,6 +406,8 @@ outbox. Contract: billing-service `docs/EMITTER_GUIDE.md`.
   `providers.toml` default on a private host (internal name, `localhost`, single-label name, non-global IP) is
   `local_gpu`, `provider` named after the host's first label (an IP → `local`), so it never joins a commercial
   vendor's price row; any other host is `platform_external`, `provider` = its dialect.
+- A tenant's registration of the platform's inference-router (`https://api.nonagentic.ai/inference-router/...`) gets
+  no event: the router bills the call to the licence token it carries, and a second event would count its tokens twice.
 - Attribution: jobs carry only the tenant (from the API token), so `tenant_id` is the job's tenant, `project_id` is
   billing's `tenant_level_project_id(tenant)`, and `license_id` / `subject_id` / `app_id` are sent empty (`actor_id`
   omitted). `usage_extra` = `{capability, unit, units, job_id, step_key}` (+ `pages`, `byo`, `usage_unknown`).
@@ -467,7 +475,8 @@ is unchanged.
 The deployment layer: `region`, `mode = "dev" | "production"` (default `dev`; `production` allows no
 `[ocr]`/`[vision]`/`[transcribe]` section — every tenant registers its own) and the dev-only
 `allow_internal_provider_hosts` (default `false`; `true` in production is a startup error). The sections are the dev
-defaults every tenant without a registration uses.
+defaults every tenant without a registration uses. `[policy]` (dev and production, optional) holds
+`trusted_provider_hosts = ["api.example.com"]` (default empty; see the SSRF guard under tenant providers).
 Zero providers (valid): `region = "eu"`. With providers (keys are `env:NAME` or `file:/path`, never inline;
 `regions` must include the deployment region; `eu` requires `zdr = true`):
 ```toml

@@ -710,6 +710,7 @@ fn serve_config(db: &TestDb, metering: Option<MeteringCfg>) -> Config {
             region: Region::Eu,
             mode: Mode::Dev,
             allow_internal_provider_hosts: false,
+            policy: Default::default(),
             ocr: None,
             vision: None,
             transcribe: None,

@@ -18,6 +18,7 @@ use super::{
     error_text,
 };
 use crate::config::ProviderCfg;
+use crate::netguard::HostGuard;
 
 /// The async transcription job surface the ASR host mounts next to the sync route.
 const JOBS_PATH: &str = "/jobs";
@@ -143,14 +144,25 @@ fn billable_seconds(seconds: Option<f64>) -> Option<i64> {
 impl TranscribeClient {
     pub fn new(cfg: &ProviderCfg, health: Arc<ProviderHealth>) -> crate::Result<Self> {
         Ok(Self {
-            http: Http::new(Capability::Transcribe, &["openai"], cfg, health, false)?,
+            http: Http::new(
+                Capability::Transcribe,
+                &["openai"],
+                cfg,
+                health,
+                &HostGuard::Off,
+            )?,
         })
     }
 
-    /// A tenant-registered provider: connects only to public addresses, no proxy.
-    pub fn guarded(cfg: &ProviderCfg, health: Arc<ProviderHealth>) -> crate::Result<Self> {
+    /// With `guard` on, a tenant-registered provider: connects only to public addresses (or a
+    /// trusted host's private one), no proxy.
+    pub fn with_guard(
+        cfg: &ProviderCfg,
+        health: Arc<ProviderHealth>,
+        guard: &HostGuard,
+    ) -> crate::Result<Self> {
         Ok(Self {
-            http: Http::new(Capability::Transcribe, &["openai"], cfg, health, true)?,
+            http: Http::new(Capability::Transcribe, &["openai"], cfg, health, guard)?,
         })
     }
 

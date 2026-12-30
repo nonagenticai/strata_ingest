@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::error::{IngestError, Result};
 use crate::limits::Limits;
+use crate::netguard::TrustedHosts;
 
 pub const DEFAULT_DATABASE_URL: &str =
     "postgres://strata_ingest:strata_ingest@127.0.0.1:5441/strata_ingest";
@@ -130,6 +131,18 @@ fn default_concurrency() -> usize {
     DEFAULT_PROVIDER_CONCURRENCY
 }
 
+/// `[policy]`: what a tenant registration may use (same section and key as strata_rag's).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// Dev and production: exact lowercase DNS names (e.g. the platform's API gateway) that a
+    /// tenant may register although they resolve to a private or CGNAT address; https on the
+    /// default port only, every other guard rule kept. Default empty. An entry that is not a
+    /// plain public DNS name is a startup error.
+    #[serde(default)]
+    pub trusted_provider_hosts: TrustedHosts,
+}
+
 /// `providers.toml`: the deployment region plus the optional capabilities. Any other section or
 /// field is an error. Build it with [`ProvidersFile::load`] — a bare `toml::from_str` leaves the
 /// `api_key` references unresolved and skips validation.
@@ -145,6 +158,8 @@ pub struct ProvidersFile {
     /// tenant registration. The sections below are operator-set and never guarded.
     #[serde(default)]
     pub allow_internal_provider_hosts: bool,
+    #[serde(default)]
+    pub policy: Policy,
     pub ocr: Option<ProviderCfg>,
     pub vision: Option<ProviderCfg>,
     pub transcribe: Option<ProviderCfg>,

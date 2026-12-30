@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::{Body, Capability, Http, ProviderError, ProviderHealth, Usage, UsageUnit, data_url};
 use crate::config::ProviderCfg;
+use crate::netguard::HostGuard;
 
 /// The caption instruction (spec; exact text).
 pub const CAPTION_PROMPT: &str = "Describe this figure factually in at most 120 words. Transcribe any visible text, labels and numbers exactly. Do not speculate.";
@@ -56,14 +57,25 @@ struct ChatUsage {
 impl VisionClient {
     pub fn new(cfg: &ProviderCfg, health: Arc<ProviderHealth>) -> crate::Result<Self> {
         Ok(Self {
-            http: Http::new(Capability::Vision, &["openai"], cfg, health, false)?,
+            http: Http::new(
+                Capability::Vision,
+                &["openai"],
+                cfg,
+                health,
+                &HostGuard::Off,
+            )?,
         })
     }
 
-    /// A tenant-registered provider: connects only to public addresses, no proxy.
-    pub fn guarded(cfg: &ProviderCfg, health: Arc<ProviderHealth>) -> crate::Result<Self> {
+    /// With `guard` on, a tenant-registered provider: connects only to public addresses (or a
+    /// trusted host's private one), no proxy.
+    pub fn with_guard(
+        cfg: &ProviderCfg,
+        health: Arc<ProviderHealth>,
+        guard: &HostGuard,
+    ) -> crate::Result<Self> {
         Ok(Self {
-            http: Http::new(Capability::Vision, &["openai"], cfg, health, true)?,
+            http: Http::new(Capability::Vision, &["openai"], cfg, health, guard)?,
         })
     }
 

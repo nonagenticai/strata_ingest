@@ -481,6 +481,7 @@ async fn env_full(
             // so the loopback fake needs no `allow_internal_provider_hosts`.
             mode: Mode::Dev,
             allow_internal_provider_hosts: false,
+            policy: Default::default(),
             ocr: match ocr_override {
                 Some(base) => Some(provider(base, "mistral")),
                 None => p.ocr.then(|| provider(&fake, "mistral")),

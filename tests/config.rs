@@ -215,6 +215,30 @@ fn mode_defaults_to_dev_and_the_cluster_shape_stays_valid() {
 }
 
 #[test]
+fn trusted_provider_hosts_are_empty_by_default_and_checked_at_startup() {
+    for mode in ["dev", "production"] {
+        let head = format!("region = \"eu\"\nmode = \"{mode}\"\n");
+        let p = load(&head, &HashMap::new()).expect("no [policy]");
+        assert_eq!(p.policy, Default::default());
+        let file = |host: &str| format!("{head}[policy]\ntrusted_provider_hosts = [\"{host}\"]\n");
+        let p = load(&file("api.nonagentic.ai"), &HashMap::new()).expect("an exact DNS name");
+        assert_ne!(p.policy, Default::default());
+        for bad in [
+            "https://api.nonagentic.ai",
+            "*.nonagentic.ai",
+            "10.0.0.1",
+            "localhost",
+        ] {
+            let m = config_err(load(&file(bad), &HashMap::new()));
+            assert!(
+                m.contains("policy.trusted_provider_hosts: entry 1"),
+                "{bad}: {m}"
+            );
+        }
+    }
+}
+
+#[test]
 fn production_has_no_defaults_and_keeps_the_guard() {
     let p = load("region = \"eu\"\nmode = \"production\"\n", &HashMap::new())
         .expect("production without sections");

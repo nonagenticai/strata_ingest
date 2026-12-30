@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::{Body, Capability, Http, ProviderError, ProviderHealth, Usage, UsageUnit, data_url};
 use crate::config::ProviderCfg;
+use crate::netguard::HostGuard;
 
 /// A document (PDF) or a single image to OCR.
 #[derive(Debug, Clone)]
@@ -72,14 +73,19 @@ struct UsageInfo {
 impl OcrClient {
     pub fn new(cfg: &ProviderCfg, health: Arc<ProviderHealth>) -> crate::Result<Self> {
         Ok(Self {
-            http: Http::new(Capability::Ocr, &["mistral"], cfg, health, false)?,
+            http: Http::new(Capability::Ocr, &["mistral"], cfg, health, &HostGuard::Off)?,
         })
     }
 
-    /// A tenant-registered provider: connects only to public addresses, no proxy.
-    pub fn guarded(cfg: &ProviderCfg, health: Arc<ProviderHealth>) -> crate::Result<Self> {
+    /// With `guard` on, a tenant-registered provider: connects only to public addresses (or a
+    /// trusted host's private one), no proxy.
+    pub fn with_guard(
+        cfg: &ProviderCfg,
+        health: Arc<ProviderHealth>,
+        guard: &HostGuard,
+    ) -> crate::Result<Self> {
         Ok(Self {
-            http: Http::new(Capability::Ocr, &["mistral"], cfg, health, true)?,
+            http: Http::new(Capability::Ocr, &["mistral"], cfg, health, guard)?,
         })
     }
 

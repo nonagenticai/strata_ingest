@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::config::{ProviderCfg, Secret, redact_url};
 use crate::error::{IngestError, StepError};
+use crate::netguard::{GuardedResolver, HostGuard};
 
 /// The tenant a provider call is for, when it differs from the credential's own tenant.
 ///
@@ -306,15 +307,15 @@ impl fmt::Debug for Http {
 }
 
 impl Http {
-    /// `guarded`: a tenant registration — resolve through [`crate::netguard::GuardedResolver`]
-    /// (never connect to a non-public address, also after a DNS change) and ignore proxy env
-    /// vars. `providers.toml` defaults are operator-set and unguarded.
+    /// `HostGuard::On`: a tenant registration — resolve through [`GuardedResolver`] (never
+    /// connect to a non-public address, also after a DNS change, except a trusted host's own) and
+    /// ignore proxy env vars. `providers.toml` defaults are operator-set and unguarded.
     pub(crate) fn new(
         capability: Capability,
         dialects: &[&str],
         cfg: &ProviderCfg,
         health: Arc<ProviderHealth>,
-        guarded: bool,
+        guard: &HostGuard,
     ) -> crate::Result<Self> {
         let cap = capability.as_str();
         if !dialects.contains(&cfg.dialect.as_str()) {
@@ -326,10 +327,10 @@ impl Http {
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_millis(cfg.timeout_ms))
             .redirect(reqwest::redirect::Policy::none());
-        if guarded {
+        if let HostGuard::On(trusted) = guard {
             builder = builder
                 .no_proxy()
-                .dns_resolver(crate::netguard::GuardedResolver);
+                .dns_resolver(GuardedResolver::for_url(&cfg.base_url, trusted));
         }
         let http = builder
             .build()
