@@ -249,7 +249,7 @@ impl StrataClient {
         }))
     }
 
-    /// One request of the re-ingest copy (API side, not a step): sends `req` with auth and the
+    /// One short request (a re-ingest copy's, an item's removal): sends `req` with auth and the
     /// tenant header, bounded by [`STORE_LOOKUP_TIMEOUT`]; answers the status and the body.
     async fn call(
         &self,
@@ -342,6 +342,31 @@ impl StrataClient {
             return Ok(());
         }
         Err(api_error("DELETE document", status, &text))
+    }
+
+    /// Deletes one item of a source in leaf `store_id` (`DELETE /api/sources/{source_id}/documents`).
+    /// strata answers an item it does not hold with success too.
+    pub async fn delete_item(
+        &self,
+        tenant: Uuid,
+        store_id: Uuid,
+        source_id: &str,
+        item_key: &str,
+    ) -> crate::Result<()> {
+        let bad = |e: String| IngestError::Config(format!("strata url: {e}"));
+        let mut url = url::Url::parse(&self.base).map_err(|e| bad(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|()| bad("not a base".into()))?
+            .pop_if_empty()
+            .extend(["api", "sources", source_id, "documents"]);
+        url.query_pairs_mut()
+            .append_pair("item_key", item_key)
+            .append_pair("store_id", &store_id.to_string());
+        let (status, text) = self.call(tenant, self.http.delete(url.as_str())).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(api_error("DELETE item", status, &text))
     }
 
     /// Whether `root` is the root of a PUBLISHED platform pack (`GET /api/platform/packs`, the

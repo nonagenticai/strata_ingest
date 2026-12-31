@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use serde_json::{Value, json};
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 use common::{FakeStorage, STORAGE_BUCKET, TestDb};
 use strata_ingest::config::{Config, Mode, ProvidersFile, Region, Secret};
-use strata_ingest::db::{source_credentials, steps};
+use strata_ingest::db::source_items::{self, Scope};
+use strata_ingest::db::{jobs, source_credentials, steps};
 use strata_ingest::limits::{Limits, SITEMAP_MAX_CHILD_SITEMAPS};
 use strata_ingest::netguard::Resolution;
 use strata_ingest::pipeline::{Ctx, discover};
@@ -77,8 +78,16 @@ struct Scraper {
     down: HashSet<String>,
     /// URLs answered 503 on their first n requests.
     fail_first: HashMap<String, usize>,
+    /// url → its `links` from now on, instead of those above.
+    relinked: std::sync::Mutex<HashMap<String, Vec<String>>>,
+    /// url → its title, instead of the default one.
+    title: std::sync::Mutex<HashMap<String, String>>,
     /// url → its text, instead of the default one.
     text: std::sync::Mutex<HashMap<String, String>>,
+    /// URLs whose page has a sign-in form.
+    form: std::sync::Mutex<HashSet<String>>,
+    /// URLs answered 404 to a request without a cookie.
+    private: HashSet<String>,
     /// url → the error of a failed scrape (`HTTP 404: Not Found`).
     broken: std::sync::Mutex<HashMap<String, String>>,
     /// url → where the page redirects to.
@@ -95,11 +104,13 @@ async fn scrape(State(s): State<Arc<Scraper>>, axum::Json(body): axum::Json<Valu
         *n += 1;
         *n
     };
+    let denied = s.private.contains(&url) && body["headers"]["cookie"].is_null();
     s.bodies.lock().unwrap().push(body);
     if s.down.contains(&url) || s.fail_first.get(&url).is_some_and(|n| hit <= *n) {
         return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
     }
-    if let Some(error) = s.broken.lock().unwrap().get(&url) {
+    let broken = s.broken.lock().unwrap().get(&url).cloned();
+    if let Some(error) = broken.or(denied.then(|| "HTTP 404: Not Found".to_string())) {
         return axum::Json(json!({
             "url": url, "final_url": url, "title": null, "markdown_content": "",
             "status": "failed", "error": error, "links": [], "images": [],
@@ -110,16 +121,23 @@ async fn scrape(State(s): State<Arc<Scraper>>, axum::Json(body): axum::Json<Valu
     let text = text.unwrap_or_else(|| format!("The text of {url}."));
     let landed = s.lands_on.lock().unwrap().get(&url).cloned();
     let landed = landed.unwrap_or_else(|| url.clone());
-    let links: Vec<Value> = s
-        .links
-        .get(&url)
-        .cloned()
+    let title = s.title.lock().unwrap().get(&url).cloned();
+    let title = title.unwrap_or_else(|| format!("Title of {url}"));
+    let relinked = s.relinked.lock().unwrap().get(&url).cloned();
+    let links: Vec<Value> = relinked
+        .or_else(|| s.links.get(&url).cloned())
         .unwrap_or_default()
         .into_iter()
         .map(|l| json!({"text": "link", "url": l, "rel": null, "type": "internal", "score": 0.5}))
         .collect();
+    let form = s.form.lock().unwrap().contains(&url);
+    let html = if form {
+        r#"<form><input name="p" type="password"></form>"#
+    } else {
+        "<p>The text.</p>"
+    };
     axum::Json(json!({
-        "url": url, "final_url": landed, "title": format!("Title of {url}"),
+        "url": url, "final_url": landed, "title": title, "html_content": html,
         "markdown_content": format!("# Page\n\n{text}\n"),
         "status": "completed", "links": links, "images": [],
     }))
@@ -204,12 +222,57 @@ async fn sitemap_handler(State(maps): State<Arc<Maps>>, Path(path): Path<String>
 
 type Received = Arc<std::sync::Mutex<Vec<Value>>>;
 
+/// What the strata mock holds.
+#[derive(Default)]
+struct Held {
+    /// `(source_id, item_key)` → the document's id and text.
+    items: std::sync::Mutex<HashMap<(String, String), (Uuid, Value)>>,
+    /// Item keys whose removal is answered 503.
+    refuses: std::sync::Mutex<HashSet<String>>,
+    /// Item keys whose removal was asked for, in order.
+    removals: std::sync::Mutex<Vec<String>>,
+    /// Item keys whose delivery is stored, but not answered while they are here.
+    slow: std::sync::Mutex<HashSet<String>>,
+    /// Those of them being delivered.
+    waiting: std::sync::Mutex<HashSet<String>>,
+}
+
+impl Held {
+    async fn answer_slowly(&self, key: &str) {
+        while self.slow.lock().unwrap().contains(key) {
+            self.waiting.lock().unwrap().insert(key.to_string());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// `DELETE /api/sources/{source_id}/documents?item_key=&store_id=`: 200, also when there is none.
+async fn delete_item(
+    State(held): State<Arc<Held>>,
+    Path(source_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    assert_eq!(q["store_id"], leaf().to_string());
+    let key = q["item_key"].clone();
+    held.removals.lock().unwrap().push(key.clone());
+    if held.refuses.lock().unwrap().contains(&key) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
+    }
+    let gone = held.items.lock().unwrap().remove(&(source_id, key));
+    let deleted = u8::from(gone.is_some());
+    axum::Json(json!({"deleted": deleted, "kept": 0, "stores": deleted, "refused_stores": []}))
+        .into_response()
+}
+
 /// An item (`source_id` + `item_key`) keeps its document id: `existing` for the same text,
 /// `replaced` for another. A document without a key is always `created`.
-async fn strata_mock() -> (String, Received) {
+async fn strata_mock() -> (String, Received, Arc<Held>) {
     let received: Received = Arc::default();
-    let items: Arc<std::sync::Mutex<HashMap<String, (Uuid, Value)>>> = Arc::default();
-    let out = received.clone();
+    let held: Arc<Held> = Arc::default();
+    let (out, held_out) = (received.clone(), held.clone());
+    let removals = Router::new()
+        .route("/api/sources/{source_id}/documents", delete(delete_item))
+        .with_state(held.clone());
     let app = Router::new()
         .route(
             "/api/stores/{id}",
@@ -230,7 +293,7 @@ async fn strata_mock() -> (String, Received) {
         .route(
             "/api/stores/{id}/documents",
             post(move |axum::Json(body): axum::Json<Value>| {
-                let (received, items) = (received.clone(), items.clone());
+                let (received, held) = (received.clone(), held.clone());
                 async move {
                     // strata's platform-store licence check (strata_rag `check_platform_license`).
                     let refused = body["provenance"]["license"] == "all-rights-reserved";
@@ -243,24 +306,30 @@ async fn strata_mock() -> (String, Received) {
                                  knowledge; allowed (STRATA_PLATFORM_LICENSES): CC-BY-4.0"}})),
                         );
                     }
-                    let mut items = items.lock().unwrap();
-                    let known = body.get("item_key").map(|key| {
-                        items
-                            .entry(format!("{} {key}", body["source_id"]))
-                            .or_insert_with(|| (Uuid::now_v7(), Value::Null))
-                    });
-                    let (status, id) = match known {
-                        None => ("created", Uuid::now_v7()),
-                        Some((id, text)) => {
-                            let before = std::mem::replace(text, body["text"].clone());
-                            let status = match before {
-                                Value::Null => "created",
-                                b if b == body["text"] => "existing",
-                                _ => "replaced",
-                            };
-                            (status, *id)
+                    let (status, id) = {
+                        let mut items = held.items.lock().unwrap();
+                        let known = body.get("item_key").map(|key| {
+                            let text = |v: &Value| v.as_str().unwrap().to_string();
+                            items
+                                .entry((text(&body["source_id"]), text(key)))
+                                .or_insert_with(|| (Uuid::now_v7(), Value::Null))
+                        });
+                        match known {
+                            None => ("created", Uuid::now_v7()),
+                            Some((id, text)) => {
+                                let before = std::mem::replace(text, body["text"].clone());
+                                let status = match before {
+                                    Value::Null => "created",
+                                    b if b == body["text"] => "existing",
+                                    _ => "replaced",
+                                };
+                                (status, *id)
+                            }
                         }
                     };
+                    if let Some(key) = body["item_key"].as_str() {
+                        held.answer_slowly(key).await;
+                    }
                     let code = if status == "created" {
                         StatusCode::CREATED
                     } else {
@@ -269,8 +338,9 @@ async fn strata_mock() -> (String, Received) {
                     (code, axum::Json(json!({"status": status, "id": id})))
                 }
             }),
-        );
-    (spawn(app).await, out)
+        )
+        .merge(removals);
+    (spawn(app).await, out, held_out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -286,9 +356,18 @@ struct Env {
     maps: Arc<Maps>,
     maps_port: u16,
     received: Received,
+    held: Arc<Held>,
 }
 
 async fn env(scraper: Scraper, max_attempts: i32) -> Env {
+    let limits = Limits {
+        max_attempts,
+        ..Limits::default()
+    };
+    env_with(scraper, limits).await
+}
+
+async fn env_with(scraper: Scraper, limits: Limits) -> Env {
     let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
     let scraper = Arc::new(scraper);
     let scraper_url = spawn(
@@ -307,7 +386,7 @@ async fn env(scraper: Scraper, max_attempts: i32) -> Env {
     let maps_port: u16 = maps_url.rsplit(':').next().unwrap().parse().unwrap();
     maps.port
         .store(maps_port, std::sync::atomic::Ordering::SeqCst);
-    let (strata, received) = strata_mock().await;
+    let (strata, received, held) = strata_mock().await;
     let cfg = Config {
         database_url: db.url.clone(),
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -326,10 +405,7 @@ async fn env(scraper: Scraper, max_attempts: i32) -> Env {
         strata_url: strata,
         strata_token: Secret::new("strata-token"),
         workers: 2,
-        limits: Limits {
-            max_attempts,
-            ..Limits::default()
-        },
+        limits,
         providers: ProvidersFile {
             region: Region::Eu,
             mode: Mode::Dev,
@@ -367,6 +443,22 @@ async fn env(scraper: Scraper, max_attempts: i32) -> Env {
         maps,
         maps_port,
         received,
+        held,
+    }
+}
+
+struct Workers {
+    shutdown: CancellationToken,
+    h: tokio::task::JoinHandle<()>,
+}
+
+impl Workers {
+    async fn stop(self) {
+        self.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(30), self.h)
+            .await
+            .expect("workers stop")
+            .expect("worker pool");
     }
 }
 
@@ -413,6 +505,13 @@ impl Env {
     /// Runs the worker pool until the parent and every child have ended (up to 90 s); returns
     /// the parent's view.
     async fn run_to_end(&self, parent: Uuid) -> Value {
+        let workers = self.start_workers();
+        let view = self.ended(parent).await;
+        workers.stop().await;
+        view
+    }
+
+    fn start_workers(&self) -> Workers {
         let shutdown = CancellationToken::new();
         let opts = WorkerOpts {
             poll: Duration::from_millis(50),
@@ -427,6 +526,11 @@ impl Env {
             opts,
             default_runner(),
         ));
+        Workers { shutdown, h }
+    }
+
+    /// Waits until the parent and every child have ended; returns the parent's view.
+    async fn ended(&self, parent: Uuid) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             let open: i64 = sqlx::query_scalar(
@@ -446,11 +550,6 @@ impl Env {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(30), h)
-            .await
-            .expect("workers stop")
-            .expect("worker pool");
         self.job(parent).await
     }
 
@@ -547,12 +646,71 @@ impl Env {
             .unwrap()
     }
 
+    /// The item keys strata holds, sorted: always those of [`Env::items`].
+    async fn held(&self) -> Vec<String> {
+        let mut keys: Vec<String> = {
+            let items = self.held.items.lock().unwrap();
+            items.keys().map(|(_, key)| key.clone()).collect()
+        };
+        keys.sort();
+        let mut known = self.items().await;
+        known.sort();
+        assert_eq!(keys, known);
+        keys
+    }
+
+    /// The text strata holds for page `url`.
+    fn held_text(&self, url: &str) -> Value {
+        let items = self.held.items.lock().unwrap();
+        let (_, (_, text)) = items.iter().find(|((_, key), _)| key == url).unwrap();
+        text.clone()
+    }
+
+    /// Page `from` links to `to` from now on.
+    fn relink(&self, from: &str, to: &[&str]) {
+        let mut relinked = self.scraper.relinked.lock().unwrap();
+        relinked.insert(page(from), hub(to));
+    }
+
+    /// The scrape of page `path` fails from now on.
+    fn fails(&self, path: &str, error: &str) {
+        let mut broken = self.scraper.broken.lock().unwrap();
+        broken.insert(page(path), error.into());
+    }
+
+    async fn sql(&self, sql: &'static str) {
+        sqlx::query(sql).execute(&self.db.pool).await.unwrap();
+    }
+
+    /// The known pages whose document the run `parent` names nowhere, neither itself nor in a
+    /// child: a caller that replaces a source by its last run deletes them.
+    async fn unnamed(&self, parent: Uuid) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT item_key FROM source_items i
+             WHERE NOT EXISTS (SELECT 1 FROM ingest_jobs j
+                               WHERE (j.id = $1 OR j.parent_job_id = $1)
+                                 AND i.document_id = ANY(j.document_ids))
+             ORDER BY item_key",
+        )
+        .bind(parent)
+        .fetch_all(&self.db.pool)
+        .await
+        .unwrap()
+    }
+
     /// Runs `body` as a new parent job to its end, which must be `completed`.
     async fn sync(&self, body: &Value) -> (Uuid, Value) {
         let parent = self.accepted(body).await;
         let view = self.run_to_end(parent).await;
         assert_eq!(view["status"], "completed", "{view}");
         (parent, view)
+    }
+
+    /// As [`Env::sync`] for a run some of whose pages fail: the parent completes all the same.
+    async fn sync_partly(&self, body: &Value) {
+        let (parent, view) = self.sync(body).await;
+        assert_eq!(view["steps"][0]["output"]["complete"], false, "{view}");
+        assert_eq!(self.unnamed(parent).await, Vec::<String>::new());
     }
 
     async fn job_count(&self) -> i64 {
@@ -681,14 +839,15 @@ async fn crawl_creates_one_child_per_page_within_depth_and_domains() {
         .unwrap();
     assert_eq!(acquire["output"]["prefetched"], true, "{acquire}");
 
-    // The parent's view summarises its children; its only step is discover.
+    // The parent's view summarises its children.
     assert_eq!(view["children"]["total"], 6, "{view}");
     assert_eq!(view["children"]["by_status"]["completed"], 6);
     assert_eq!(view["children"]["by_status"]["failed"], 0);
     assert_eq!(view["child_job_ids"].as_array().unwrap().len(), 6);
     let steps = view["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 1);
+    assert_eq!(steps.len(), 2);
     assert_eq!(steps[0]["kind"], "discover");
+    assert_eq!(steps[1]["kind"], "retract");
     assert_eq!(steps[0]["output"]["pages"], 6);
     assert_eq!(steps[0]["output"]["children_created"], 6);
     // A plain url job's view has no children fields.
@@ -1247,7 +1406,7 @@ async fn a_page_that_is_gone_completes_without_a_document() {
     let (second, view) = e.sync(&body).await;
     assert_eq!(view["children"]["by_status"]["failed"], 0, "{view}");
     assert!(e.delivered(second).await[&page("/a")].1.is_empty());
-    assert!(!e.items().await.contains(&page("/a")));
+    assert!(!e.held().await.contains(&page("/a")));
     assert_eq!(view["document_ids"], json!([]), "{view}");
 }
 
@@ -1268,27 +1427,733 @@ async fn a_capped_crawl_keeps_the_documents_of_pages_it_did_not_reach() {
 
     // One page short of the whole site: the page left in the queue must count as not reached.
     let short = crawl_body(json!({"url": page("/"), "max_depth": 1, "max_pages": all.len() - 1}));
-    let (_, view) = e.sync(&short).await;
+    let (short, view) = e.sync(&short).await;
     let out = &view["steps"][0]["output"];
     assert_eq!(out["complete"], false, "{view}");
     assert_eq!(out["frontier_left"], 1, "{view}");
     let kept: HashSet<Uuid> = serde_json::from_value(view["document_ids"].clone()).unwrap();
-    assert_eq!(kept, all);
+    assert_eq!(kept.len(), 1);
+    assert!(kept.is_subset(&all));
+    assert_eq!(e.unnamed(short).await, Vec::<String>::new());
     assert_eq!(e.items().await, known);
 }
 
 #[tokio::test]
 async fn a_page_no_longer_linked_is_forgotten_after_a_complete_crawl() {
     let e = env(site(), 10).await;
-    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
     assert!(e.items().await.contains(&page("/c")));
-    // Depth 1 does not find /c and /e, and finds everything it looks for.
-    let (_, view) = e
-        .sync(&crawl_body(json!({"url": page("/"), "max_depth": 1})))
-        .await;
+    e.relink("/a", &[]);
+    let (_, view) = e.sync(&body).await;
     assert_eq!(view["steps"][0]["output"]["complete"], true, "{view}");
-    assert!(!e.items().await.contains(&page("/c")));
+    assert!(!e.held().await.contains(&page("/c")));
     assert_eq!(view["document_ids"], json!([]), "{view}");
+    assert!(view["meta"].get("kept").is_none(), "{view}");
+}
+
+/// The page that links to /c cannot be read: /c is not gone.
+#[tokio::test]
+async fn a_page_that_cannot_be_read_hides_nothing_it_links_to() {
+    let e = env(site(), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    let (first, _) = e.sync(&body).await;
+    let before = e.held().await;
+    let down = "HTTP 503: Service Unavailable".to_string();
+    e.scraper.broken.lock().unwrap().insert(page("/a"), down);
+    let (_, view) = e.sync(&body).await;
+    let out = &view["steps"][0]["output"];
+    assert_eq!(
+        (&out["unopened"], &out["complete"]),
+        (&json!(1), &json!(false)),
+        "{view}"
+    );
+    assert_eq!(e.held().await, before);
+    let kept: Vec<Uuid> = serde_json::from_value(view["document_ids"].clone()).unwrap();
+    assert!(kept.contains(&e.delivered(first).await[&page("/c")].1[0]));
+}
+
+fn hub(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|p| page(p)).collect()
+}
+
+#[tokio::test]
+async fn a_run_that_would_remove_most_pages_is_held_until_accepted() {
+    let mut s = Scraper::default();
+    let all = hub(&["/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8"]);
+    s.links.insert(page("/"), all.clone());
+    let e = env(s, 10).await;
+    let mut body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let before = e.held().await;
+    assert_eq!(before.len(), 9);
+
+    let left = hub(&["/1"]);
+    e.scraper.relinked.lock().unwrap().insert(page("/"), left);
+    let (_, view) = e.sync(&body).await;
+    let out = &view["steps"][1]["output"];
+    assert_eq!((&out["held"], &out["removed"]), (&json!(true), &json!(0)));
+    let counts = json!({"known": 9, "to_remove": 7});
+    assert_eq!(view["meta"]["held"], counts, "{view}");
+    assert_eq!(e.held().await, before);
+    // A caller that deletes what the run does not name deletes nothing either.
+    assert_eq!(view["document_ids"].as_array().unwrap().len(), 7, "{view}");
+
+    body["accept_removals"] = json!(true);
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(view["steps"][1]["output"]["removed"], 7, "{view}");
+    assert!(view["meta"].get("held").is_none(), "{view}");
+    assert_eq!(view["document_ids"], json!([]), "{view}");
+    assert_eq!(e.held().await, hub(&["/", "/1"]));
+}
+
+#[tokio::test]
+async fn two_sitemap_jobs_of_one_source_do_not_erase_each_other() {
+    let e = env(Scraper::default(), 10).await;
+    let of = |include: &str| {
+        let mut body = sitemap_body(json!({"url": e.map("sitemap.xml"), "include": [include]}));
+        body["source_id"] = json!("map-1");
+        body
+    };
+    for include in ["/docs/", "/blog/", "/docs/"] {
+        let (_, view) = e.sync(&of(include)).await;
+        assert_eq!(view["steps"][1]["output"]["to_remove"], 0, "{view}");
+    }
+    assert_eq!(
+        e.held().await,
+        hub(&["/blog/d", "/docs/a", "/docs/b", "/old/docs/c"])
+    );
+}
+
+#[tokio::test]
+async fn a_page_stays_while_another_walk_of_the_source_finds_it() {
+    let mut s = Scraper::default();
+    s.links.insert(page("/"), hub(&["/a", "/b"]));
+    s.links.insert(page("/other"), hub(&["/b"]));
+    let e = env(s, 10).await;
+    let (one, two) = (
+        crawl_body(json!({"url": page("/")})),
+        crawl_body(json!({"url": page("/other")})),
+    );
+    e.sync(&one).await;
+    e.sync(&two).await;
+    e.relink("/", &["/a"]);
+    e.sync(&one).await;
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b", "/other"]));
+    e.relink("/other", &[]);
+    e.sync(&two).await;
+    assert_eq!(e.held().await, hub(&["/", "/a", "/other"]));
+}
+
+const DOWN: &str = "HTTP 503: Service Unavailable";
+/// Makes every known page one that was delivered before walks were recorded.
+const BEFORE_WALKS: &str = "UPDATE source_items SET walks = '{}'";
+
+fn star(paths: &[&str]) -> Scraper {
+    let mut s = Scraper::default();
+    s.links.insert(page("/"), hub(paths));
+    s
+}
+
+/// The start page answers 200 and links to nothing: what was delivered before walks were recorded
+/// is asked for page by page, and is named by the run whatever the answer.
+#[tokio::test]
+async fn pages_from_before_walks_survive_a_crawl_that_finds_one_page() {
+    let e = env(star(&["/1", "/2", "/3", "/4", "/5", "/6"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let before = e.held().await;
+    e.sql(BEFORE_WALKS).await;
+    e.relink("/", &[]);
+    // One changed, one signs the reader out, one is down, one redirects.
+    let texts = [
+        ("/3", "New text. ".repeat(50)),
+        ("/4", "Password".to_string()),
+    ];
+    for (path, text) in texts {
+        e.scraper.text.lock().unwrap().insert(page(path), text);
+    }
+    let login = "Log in".to_string();
+    e.scraper.title.lock().unwrap().insert(page("/4"), login);
+    e.scraper.form.lock().unwrap().insert(page("/4"));
+    e.fails("/5", DOWN);
+    let home = page("/");
+    e.scraper.lands_on.lock().unwrap().insert(page("/6"), home);
+    let documents = e.held.items.lock().unwrap().clone();
+    let (run, view) = e.sync(&body).await;
+    assert_eq!(view["steps"][0]["output"]["asked"], 6, "{view}");
+    // A page that could not be read fails no job: nothing links to it any more.
+    assert_eq!(view["children"]["by_status"]["completed"], 7, "{view}");
+    assert_eq!(e.held().await, before);
+    assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+    assert_eq!(view["document_ids"].as_array().unwrap().len(), 6, "{view}");
+    let kept = json!({"unclaimed": 6, "other_walks": 0});
+    assert_eq!(view["meta"]["kept"], kept, "{view}");
+
+    // An answer makes none of them a page of this walk, which could then miss it.
+    let (run, view) = e.sync(&body).await;
+    assert_eq!(view["steps"][0]["output"]["asked"], 0, "{view}");
+    assert_eq!(view["steps"][1]["output"]["to_remove"], 0, "{view}");
+    assert_eq!(view["meta"]["kept"], kept, "{view}");
+    assert_eq!(*e.held.items.lock().unwrap(), documents);
+    assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_page_that_was_gone_before_walks_were_recorded_is_removed() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    e.sql(BEFORE_WALKS).await;
+    e.relink("/", &["/b"]);
+    e.fails("/a", "HTTP 404: Not Found");
+    e.sync(&body).await;
+    assert_eq!(e.held().await, hub(&["/", "/b"]));
+}
+
+/// Pages this run says nothing about do not make its removals look like a small share.
+#[tokio::test]
+async fn pages_of_no_walk_do_not_dilute_the_held_share() {
+    let old = ["/old/1", "/old/2", "/old/3", "/old/4", "/old/5", "/old/6"];
+    let old = [&old[..], &["/old/7", "/old/8", "/old/9"]].concat();
+    let e = env(star(&[&["/1", "/2", "/3", "/4"][..], &old[..]].concat()), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let before = e.held().await;
+    e.sql("UPDATE source_items SET walks = '{}' WHERE item_key LIKE '%/old/%'")
+        .await;
+    for path in &old {
+        e.fails(path, DOWN);
+    }
+    e.relink("/", &["/1"]);
+    let (_, view) = e.sync(&body).await;
+    let counts = json!({"known": 5, "to_remove": 3});
+    assert_eq!(view["meta"]["held"], counts, "{view}");
+    assert_eq!(e.held().await, before);
+}
+
+/// Pages the run itself added do not either.
+#[tokio::test]
+async fn pages_added_by_the_run_do_not_dilute_the_held_share() {
+    let e = env(star(&["/1", "/2", "/3", "/4"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let new = [
+        "/1", "/n/1", "/n/2", "/n/3", "/n/4", "/n/5", "/n/6", "/n/7", "/n/8",
+    ];
+    e.relink("/", &new);
+    let (_, view) = e.sync(&body).await;
+    let counts = json!({"known": 5, "to_remove": 3});
+    assert_eq!(view["meta"]["held"], counts, "{view}");
+}
+
+#[tokio::test]
+async fn unclaimed_pages_are_asked_for_in_turns() {
+    let e = env(Scraper::default(), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    e.sql(
+        "INSERT INTO source_items (tenant, store_id, source_id, item_key, document_id, url,
+                                   fingerprint, options, fetched_at, seen_at, first_seen_at,
+                                   signed_in)
+         SELECT tenant, store_id, source_id, item_key || 'x/' || n, gen_random_uuid(),
+                item_key || 'x/' || n, '', '{}', fetched_at, seen_at, first_seen_at, false
+         FROM source_items, generate_series(1, 150) n",
+    )
+    .await;
+    let paths: Vec<String> = (1..=150).map(|n| format!("/x/{n}")).collect();
+    for path in &paths {
+        e.fails(path, DOWN);
+    }
+    let asked = || paths.iter().map(|p| e.hits(&page(p))).sum::<usize>();
+    let (run, _) = e.sync(&body).await;
+    assert_eq!(asked(), 100);
+    assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+    // Then the others, and then none until a week has passed.
+    for _ in 0..2 {
+        e.sync(&body).await;
+        assert_eq!(asked(), 150);
+    }
+    e.sql("UPDATE source_items SET asked_at = asked_at - interval '8 days'")
+        .await;
+    e.sync(&body).await;
+    assert_eq!(asked(), 250);
+}
+
+#[tokio::test]
+async fn a_changed_start_url_keeps_and_names_the_pages_of_the_old_one() {
+    let mut s = star(&["/a", "/b", "/c"]);
+    s.links.insert(page("/new"), hub(&["/a"]));
+    let e = env(s, 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let changed = crawl_body(json!({"url": page("/new")}));
+    let all = hub(&["/", "/a", "/b", "/c", "/new"]);
+    let (run, view) = e.sync(&changed).await;
+    assert_eq!(e.held().await, all);
+    assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+    let kept = json!({"unclaimed": 0, "other_walks": 3});
+    assert_eq!(view["meta"]["kept"], kept, "{view}");
+    // The other job may still run: they were delivered just now.
+    assert_eq!(view["steps"][0]["output"]["asked"], 0, "{view}");
+
+    // It does not. What still answers stays, however often this job runs.
+    e.sql("UPDATE source_items SET seen_at = seen_at - interval '8 days'")
+        .await;
+    e.fails("/b", "HTTP 404: Not Found");
+    let (_, view) = e.sync(&changed).await;
+    assert_eq!(view["steps"][0]["output"]["asked"], 3, "{view}");
+    for _ in 0..2 {
+        assert_eq!(e.held().await, hub(&["/", "/a", "/c", "/new"]));
+        let (run, view) = e.sync(&changed).await;
+        assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+        let kept = json!({"unclaimed": 0, "other_walks": 2});
+        assert_eq!(view["meta"]["kept"], kept, "{view}");
+    }
+}
+
+/// Job A runs twice after the upgrade before job B runs at all.
+#[tokio::test]
+async fn a_job_does_not_adopt_the_pages_of_another_job() {
+    let mut s = star(&["/a"]);
+    s.links.insert(page("/b"), hub(&["/b/1", "/a"]));
+    let e = env(s, 1).await;
+    let (a, b) = (
+        crawl_body(json!({"url": page("/")})),
+        crawl_body(json!({"url": page("/b")})),
+    );
+    // A page of neither: a url job delivered it.
+    let single = json!({
+        "store_id": leaf(), "url": page("/u"), "source_id": "care-bus-crawl-1",
+        "options": {"captions": false},
+    });
+    let (_, v) = e.post(&single).await;
+    let job = Uuid::parse_str(v["jobs"][0]["job_id"].as_str().unwrap()).unwrap();
+    e.run_to_end(job).await;
+    e.sync(&b).await;
+    e.sync(&a).await;
+    let all = hub(&["/", "/a", "/b", "/b/1", "/u"]);
+    e.sql(BEFORE_WALKS).await;
+    for _ in 0..2 {
+        let (run, view) = e.sync(&a).await;
+        assert_eq!(view["steps"][1]["output"]["to_remove"], 0, "{view}");
+        assert_eq!(e.held().await, all);
+        assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+    }
+    // Nor does it take over the pages it shares with a job that has not run for a long time.
+    e.sync(&b).await;
+    e.sql("UPDATE source_items SET seen_at = seen_at - interval '200 days'")
+        .await;
+    e.relink("/", &[]);
+    for _ in 0..2 {
+        e.sync(&a).await;
+        assert_eq!(e.held().await, all);
+    }
+}
+
+/// To a reader without the credential the site denies that /p and /q exist.
+#[tokio::test]
+async fn a_job_without_the_credential_does_not_judge_pages_read_with_one() {
+    let mut s = star(&["/a", "/p"]);
+    s.links.insert(page("/in"), hub(&["/p", "/q"]));
+    s.private.extend(hub(&["/in", "/p", "/q"]));
+    let e = env(s, 1).await;
+    let inside = signed_in(json!({"url": page("/in")}));
+    let public = crawl_body(json!({"url": page("/")}));
+    let all = hub(&["/", "/a", "/in", "/p", "/q"]);
+    e.sync(&inside).await;
+    e.sync(&public).await;
+    assert_eq!(e.held().await, all);
+
+    // Nor are they asked for, whether they are known to need a credential or that is not known.
+    e.sql("UPDATE source_items SET seen_at = seen_at - interval '8 days'")
+        .await;
+    let (_, view) = e.sync(&public).await;
+    assert_eq!(view["steps"][0]["output"]["asked"], 0, "{view}");
+    e.sql(BEFORE_WALKS).await;
+    e.sql("UPDATE source_items SET signed_in = NULL").await;
+    let (run, view) = e.sync(&public).await;
+    assert_eq!(view["steps"][0]["output"]["asked"], 0, "{view}");
+    assert_eq!(e.held().await, all);
+    assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+
+    // The job that has it does judge them.
+    e.sync(&inside).await;
+    e.fails("/q", "HTTP 404: Not Found");
+    e.sync(&inside).await;
+    assert_eq!(e.held().await, hub(&["/", "/a", "/in", "/p"]));
+}
+
+#[tokio::test]
+async fn the_same_crawl_without_its_credential_is_another_walk() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    e.sync(&signed_in(json!({"url": page("/")}))).await;
+    let before = e.held().await;
+    // Without a session the start page shows fewer links.
+    e.relink("/", &["/a"]);
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    assert_eq!(e.held().await, before);
+}
+
+/// /old redirected to /new, and answers 404 now. /new is asked itself.
+#[tokio::test]
+async fn a_page_whose_redirecting_address_is_gone_goes_only_when_it_is_gone_itself() {
+    let e = env(star(&["/old", "/down"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    let new = page("/new");
+    e.scraper.lands_on.lock().unwrap().insert(page("/old"), new);
+    e.sync(&body).await;
+    // The walk is not complete: nothing goes because it is missing.
+    e.fails("/down", DOWN);
+    e.fails("/old", "HTTP 404: Not Found");
+    e.sync_partly(&body).await;
+    assert_eq!(e.held().await, hub(&["/", "/down", "/new"]));
+    e.sql("UPDATE source_items SET asked_at = NULL").await;
+    e.fails("/new", "HTTP 404: Not Found");
+    e.sync_partly(&body).await;
+    assert_eq!(e.held().await, hub(&["/", "/down"]));
+}
+
+/// The caller takes a run without documents for a failed one; the kept documents must not hide it.
+#[tokio::test]
+async fn a_run_whose_pages_give_no_document_fails_and_removes_nothing() {
+    let e = env(Scraper::default(), 1).await;
+    let mut body = sitemap_body(json!({"url": e.map("sitemap.xml")}));
+    body["source_id"] = json!("map-1");
+    body["accept_removals"] = json!(true);
+    e.sync(&body).await;
+    let before = e.held().await;
+    // Past the time a <lastmod> is believed.
+    e.sql("UPDATE source_items SET fetched_at = fetched_at - interval '8 days'")
+        .await;
+    for path in ["/docs/a", "/docs/b", "/old/docs/c", "/blog/d"] {
+        e.fails(path, "HTTP 404: Not Found");
+    }
+    let parent = e.accepted(&body).await;
+    let view = e.run_to_end(parent).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert_eq!(view["error"]["code"], "no_documents", "{view}");
+    assert_eq!(e.held().await, before);
+}
+
+#[tokio::test]
+async fn a_failing_strata_ends_an_attempt_early_and_the_next_starts_elsewhere() {
+    let e = env(star(&["/1", "/2", "/3", "/4", "/5", "/6"]), 2).await;
+    let mut body = crawl_body(json!({"url": page("/")}));
+    body["accept_removals"] = json!(true);
+    e.sync(&body).await;
+    e.relink("/", &[]);
+    let stuck = hub(&["/1", "/2", "/3"]);
+    e.held.refuses.lock().unwrap().extend(stuck.clone());
+    let parent = e.accepted(&body).await;
+    let view = e.run_to_end(parent).await;
+    assert_eq!(view["error"]["code"], "removal_unavailable", "{view}");
+    let order = ["/1", "/2", "/3", "/4", "/5", "/6", "/1", "/2", "/3"];
+    assert_eq!(*e.held.removals.lock().unwrap(), hub(&order));
+    assert_eq!(e.held().await, hub(&["/", "/1", "/2", "/3"]));
+}
+
+#[tokio::test]
+async fn many_removals_are_shared_out_over_several_steps() {
+    let limits = Limits {
+        retract_slice_s: 0,
+        ..Limits::default()
+    };
+    let e = env_with(star(&["/1", "/2", "/3", "/4"]), limits).await;
+    let mut body = crawl_body(json!({"url": page("/")}));
+    body["accept_removals"] = json!(true);
+    e.sync(&body).await;
+    e.relink("/", &[]);
+    let (_, view) = e.sync(&body).await;
+    // One removal per step, and one step that ends the run.
+    let steps = view["steps"].as_array().unwrap();
+    let retracts = steps.iter().filter(|s| s["kind"] == "retract").count();
+    assert_eq!(retracts, 5, "{view}");
+    assert_eq!(e.held().await, hub(&["/"]));
+}
+
+/// A page at the depth limit with more links than are kept: /b may be among those cut off.
+#[tokio::test]
+async fn links_cut_off_beyond_the_depth_make_a_crawl_incomplete() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    let body = crawl_body(json!({"url": page("/"), "max_depth": 1}));
+    e.sync(&body).await;
+    e.relink("/", &["/a"]);
+    let mut links: Vec<String> = (0..1000).map(|i| page(&format!("/x/{i}"))).collect();
+    links.push(page("/b"));
+    let from = page("/a");
+    e.scraper.relinked.lock().unwrap().insert(from, links);
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(view["steps"][0]["output"]["complete"], false, "{view}");
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b"]));
+}
+
+/// Depth 1 opens / and /a and sees the link to /b; it knows nothing about /c.
+#[tokio::test]
+async fn a_lowered_max_depth_removes_nothing() {
+    let mut s = star(&["/a"]);
+    s.links.insert(page("/a"), hub(&["/b"]));
+    s.links.insert(page("/b"), hub(&["/c"]));
+    let e = env(s, 1).await;
+    e.sync(&crawl_body(json!({"url": page("/"), "max_depth": 3})))
+        .await;
+    let before = e.held().await;
+    assert_eq!(before.len(), 4);
+    let shallow = crawl_body(json!({"url": page("/"), "max_depth": 1}));
+    let (run, view) = e.sync(&shallow).await;
+    assert_eq!(view["steps"][0]["output"]["complete"], true, "{view}");
+    assert_eq!(e.held().await, before);
+    assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_page_still_linked_beyond_the_depth_is_not_absent() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    let body = crawl_body(json!({"url": page("/"), "max_depth": 1}));
+    e.sync(&body).await;
+    // /b moves one level down, past the depth.
+    e.relink("/", &["/a"]);
+    e.relink("/a", &["/b"]);
+    let (run, _) = e.sync(&body).await;
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b"]));
+    assert_eq!(e.unnamed(run).await, Vec::<String>::new());
+    // No link is left: a depth does not stop removals.
+    e.relink("/a", &[]);
+    e.sync(&body).await;
+    assert_eq!(e.held().await, hub(&["/", "/a"]));
+}
+
+impl Env {
+    /// A run of `body` that starts now and discovers nothing before [`Env::resume`].
+    async fn paused(&self, body: &Value) -> Uuid {
+        let parent = self.accepted(body).await;
+        self.run_after(parent, 3600.0).await;
+        parent
+    }
+
+    async fn resume(&self, parent: Uuid) -> Value {
+        self.run_after(parent, 0.0).await;
+        self.run_to_end(parent).await
+    }
+
+    async fn run_after(&self, parent: Uuid, seconds: f64) {
+        sqlx::query(
+            "UPDATE ingest_steps SET run_after = now() + make_interval(secs => $2)
+             WHERE job_id = $1",
+        )
+        .bind(parent)
+        .bind(seconds)
+        .execute(&self.db.pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// A run that started first and ends last, and no longer finds /a.
+#[tokio::test]
+async fn a_page_a_newer_run_delivered_is_not_removed() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let older = e.paused(&body).await;
+    e.sync(&body).await;
+    e.relink("/", &["/b"]);
+    let view = e.resume(older).await;
+    assert_eq!(view["steps"][1]["output"]["to_remove"], 0, "{view}");
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b"]));
+    assert_eq!(e.unnamed(older).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_page_a_newer_run_found_but_did_not_deliver_is_not_removed() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let older = e.paused(&body).await;
+    e.fails("/a", DOWN);
+    e.sync(&body).await;
+    e.relink("/", &["/b"]);
+    let view = e.resume(older).await;
+    let out = &view["steps"][1]["output"];
+    assert_eq!((&out["to_remove"], &out["removed"]), (&json!(1), &json!(0)));
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b"]));
+    assert_eq!(e.unnamed(older).await, Vec::<String>::new());
+}
+
+impl Env {
+    /// A url job of page `path`, on running workers, whose delivery of `key` strata has stored and
+    /// not answered yet.
+    async fn delivering(&self, path: &str, key: &str) -> Uuid {
+        self.held.slow.lock().unwrap().insert(page(key));
+        let body = json!({
+            "store_id": leaf(), "url": page(path), "source_id": "care-bus-crawl-1",
+            "options": {"captions": false},
+        });
+        let (_, v) = self.post(&body).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !self.held.waiting.lock().unwrap().contains(&page(key)) {
+            assert!(tokio::time::Instant::now() < deadline, "{v}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Uuid::parse_str(v["jobs"][0]["job_id"].as_str().unwrap()).unwrap()
+    }
+}
+
+/// A run that started before the delivery ends while strata works on it. The delivery is of a page
+/// that /alias redirects to, so its job does not name the page.
+#[tokio::test]
+async fn a_page_being_delivered_is_not_removed() {
+    let e = env(star(&["/a", "/b"]), 3).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let older = e.paused(&body).await;
+    e.relink("/", &["/b"]);
+    let lands = page("/a");
+    e.scraper
+        .lands_on
+        .lock()
+        .unwrap()
+        .insert(page("/alias"), lands);
+    let workers = e.start_workers();
+    let job = e.delivering("/alias", "/a").await;
+    e.run_after(older, 0.0).await;
+    let view = e.ended(older).await;
+    assert_eq!(view["steps"][1]["output"]["removed"], 0, "{view}");
+    e.held.slow.lock().unwrap().clear();
+    assert_eq!(e.ended(job).await["status"], "completed");
+    workers.stop().await;
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b"]));
+}
+
+/// A run that started after the delivery began removes the page while strata works on it: the
+/// document may be gone with it, so the page is delivered again.
+#[tokio::test]
+async fn a_page_removed_during_its_delivery_is_delivered_again() {
+    let e = env(star(&["/a", "/b"]), 3).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    e.relink("/", &["/b"]);
+    let workers = e.start_workers();
+    let job = e.delivering("/a", "/a").await;
+    let run = e.accepted(&body).await;
+    let view = e.ended(run).await;
+    assert_eq!(view["steps"][1]["output"]["removed"], 1, "{view}");
+    e.held.slow.lock().unwrap().clear();
+    let view = e.ended(job).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    workers.stop().await;
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b"]));
+}
+
+/// The lock of a removal: a delivery waits for it.
+#[tokio::test]
+async fn a_delivery_waits_for_the_removal_of_its_page() {
+    let e = env(star(&["/a"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let older = e.paused(&body).await;
+    let pool = &e.db.pool;
+    let parent = jobs::job(pool, tenant(), older).await.unwrap();
+    let scope = Scope::of(&parent).unwrap();
+    let key = page("/a");
+    let lock = source_items::lock_for_removal(pool, scope, &parent, &key)
+        .await
+        .unwrap()
+        .expect("nobody delivered it since the run started");
+    let mut touch = Box::pin(source_items::touch(pool, scope, &key));
+    let waits = tokio::time::timeout(Duration::from_millis(300), &mut touch).await;
+    assert!(waits.is_err(), "a delivery started during the removal");
+    drop(lock);
+    assert!(touch.await.unwrap());
+    // Seen since that run started, after it chose the page.
+    let lock = source_items::lock_for_removal(pool, scope, &parent, &key).await;
+    assert!(lock.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_page_strata_does_not_remove_blocks_no_other_and_is_tried_again() {
+    let e = env(site(), 1).await;
+    let body = crawl_body(json!({"url": page("/"), "max_depth": 1}));
+    e.sync(&body).await;
+    for path in ["/a", "/b"] {
+        let gone = "HTTP 410: Gone".to_string();
+        e.scraper.broken.lock().unwrap().insert(page(path), gone);
+    }
+    e.held.refuses.lock().unwrap().insert(page("/a"));
+    let parent = e.accepted(&body).await;
+    let view = e.run_to_end(parent).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert_eq!(view["error"]["code"], "removal_unavailable", "{view}");
+    let left = e.held().await;
+    assert!(left.contains(&page("/a")) && !left.contains(&page("/b")));
+
+    e.held.refuses.lock().unwrap().clear();
+    let path = format!("/api/ingest/jobs/{parent}/retry");
+    let (s, v) = e.call(reqwest::Method::POST, &path).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let view = e.run_to_end(parent).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert!(!e.held().await.contains(&page("/a")));
+}
+
+/// A worker that died after strata removed the page and before the page was forgotten.
+#[tokio::test]
+async fn a_page_strata_already_removed_is_forgotten() {
+    let e = env(site(), 1).await;
+    let body = crawl_body(json!({"url": page("/"), "max_depth": 1}));
+    e.sync(&body).await;
+    let gone = "HTTP 404: Not Found".to_string();
+    e.scraper.broken.lock().unwrap().insert(page("/a"), gone);
+    let item = ("care-bus-crawl-1".to_string(), page("/a"));
+    assert!(e.held.items.lock().unwrap().remove(&item).is_some());
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(view["steps"][1]["output"]["removed"], 1, "{view}");
+    assert!(!e.held().await.contains(&page("/a")));
+}
+
+#[tokio::test]
+async fn a_login_or_error_page_served_as_the_page_replaces_nothing() {
+    let e = env(site(), 1).await;
+    let body = crawl_body(json!({"url": page("/"), "max_depth": 1}));
+    e.sync(&body).await;
+    let (before, text) = (e.held().await, e.held_text(&page("/a")));
+    let serve = |url: String, title: &str, text: &str| {
+        let (titles, texts) = (&e.scraper.title, &e.scraper.text);
+        titles.lock().unwrap().insert(url.clone(), title.into());
+        texts.lock().unwrap().insert(url, text.into());
+    };
+    serve(page("/a"), "Log in | Example", "E-mail and password");
+    e.scraper.form.lock().unwrap().extend(hub(&["/", "/a"]));
+    serve(
+        page("/b"),
+        "Site under maintenance",
+        "Please come back later.",
+    );
+    let (second, view) = e.sync(&body).await;
+    let out = &view["steps"][0]["output"];
+    assert_eq!(
+        (&out["skipped_refused"], &out["complete"]),
+        (&json!(2), &json!(false)),
+        "{view}"
+    );
+    assert_eq!(e.delivered(second).await.len(), 2);
+    assert_eq!(e.held().await, before);
+    assert_eq!(e.held_text(&page("/a")), text);
+
+    // A page read by its own job.
+    let (_, v) = e
+        .post(&json!({"store_id": leaf(), "url": page("/a"), "source_id": "care-bus-crawl-1"}))
+        .await;
+    let job = Uuid::parse_str(v["jobs"][0]["job_id"].as_str().unwrap()).unwrap();
+    let view = e.run_to_end(job).await;
+    assert_eq!(view["error"]["code"], "source_auth", "{view}");
+
+    serve(page("/"), "Sign in", "Password");
+    let parent = e.accepted(&body).await;
+    let view = e.run_to_end(parent).await;
+    assert_eq!(view["error"]["code"], "source_auth", "{view}");
+    assert_eq!(view["children"]["total"], 0, "{view}");
+    assert_eq!(e.held().await, before);
+    assert_eq!(e.held_text(&page("/a")), text);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1395,6 +2260,35 @@ async fn an_expired_session_never_replaces_pages_with_the_login_form() {
     assert_eq!(view["error"]["code"], "source_auth", "{view}");
 }
 
+#[tokio::test]
+async fn a_page_without_the_marker_of_signed_in_pages_is_refused() {
+    let e = env(site(), 10).await;
+    let mut body = signed_in(json!({"url": page("/"), "max_depth": 1}));
+    body["source"]["config"]["auth"]["marker"] = json!("Signed in as Kim");
+    let show = |path: &str, text: &str| {
+        let mut texts = e.scraper.text.lock().unwrap();
+        texts.insert(page(path), text.into());
+    };
+    for path in ["/", "/a", "/b"] {
+        show(path, "Signed in as\nKim. The text.");
+    }
+    // The session, and so the marker, is not for the page on the other host.
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(view["steps"][0]["output"]["complete"], true, "{view}");
+    let before = e.held().await;
+    assert_eq!(before.len(), 4);
+
+    show("/a", "Welcome. Choose a plan.");
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(view["steps"][0]["output"]["skipped_refused"], 1, "{view}");
+    assert_eq!(e.held().await, before);
+    show("/", "Welcome. Choose a plan.");
+    let parent = e.accepted(&body).await;
+    let view = e.run_to_end(parent).await;
+    assert_eq!(view["error"]["code"], "source_auth", "{view}");
+    assert_eq!(e.held().await, before);
+}
+
 // ---------------------------------------------------------------------------------------------
 // validation
 
@@ -1430,6 +2324,9 @@ async fn invalid_discovery_configs_are_422_and_store_nothing() {
     with_credentials["source"]["config"]["auth"] = json!("never-echoed-7c1");
     bodies.push(with_credentials);
     bodies.push(crawl_body(json!({"url": url, "auth": {"type": "bearer"}})));
+    let mut blank_marker = signed_in(json!({"url": url}));
+    blank_marker["source"]["config"]["auth"]["marker"] = json!(" ");
+    bodies.push(blank_marker);
     let mut with_mapping = sitemap_body(json!({"url": url}));
     with_mapping["mapping"] = json!([{"source_field": "a", "entity": "E", "attribute": "a"}]);
     bodies.push(with_mapping);

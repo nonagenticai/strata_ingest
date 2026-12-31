@@ -132,6 +132,18 @@ pub const SITEMAP_MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const SITEMAP_MAX_ENTRIES: usize = 50_000;
 /// Child job ids a parent's job view lists (`child_job_ids`).
 pub const MAX_CHILD_IDS: i64 = 1000;
+// A page with more links than are kept leaves some in the queue, which makes the walk incomplete.
+const _: () = assert!(CRAWL_MAX_LINKS_PER_PAGE > CRAWL_MAX_PAGES);
+
+/// A sync that would remove a larger share of the pages it knows is held (`pipeline::retract`).
+pub const DEFAULT_MAX_REMOVAL_PERCENT: u32 = 25;
+/// How long one Retract step removes pages before another continues; far below its deadline.
+pub const RETRACT_SLICE_S: u64 = 600;
+/// Pages a sync may remove whatever their share, so a source of a few pages still syncs.
+pub const REMOVAL_ALWAYS_ALLOWED: usize = 2;
+/// Known pages that its walk did not find which one run asks for directly; the next run asks for
+/// others.
+pub const MAX_ASKED_PER_RUN: i64 = 100;
 
 /// The run ceiling of a step of `kind`.
 pub fn step_deadline(kind: crate::db::steps::StepKind) -> std::time::Duration {
@@ -142,7 +154,8 @@ pub fn step_deadline(kind: crate::db::steps::StepKind) -> std::time::Duration {
         StepKind::Caption => STEP_DEADLINE_CAPTION_S,
         StepKind::TranscribeSegment => STEP_DEADLINE_TRANSCRIBE_SEGMENT_S,
         StepKind::Deliver => STEP_DEADLINE_DELIVER_S,
-        StepKind::Discover => STEP_DEADLINE_DISCOVER_S,
+        // Retract removes as many pages as Discover can find, one request each.
+        StepKind::Discover | StepKind::Retract => STEP_DEADLINE_DISCOVER_S,
         StepKind::Acquire | StepKind::Scan | StepKind::Detect | StepKind::Bundle => {
             STEP_DEADLINE_DEFAULT_S
         }
@@ -166,6 +179,10 @@ pub struct Limits {
     pub max_attempts: i32,
     pub max_ocr_input_bytes: u64,
     pub docling_ocr_engine: String,
+    /// 100 never holds a sync.
+    pub max_removal_percent: u32,
+    /// [`RETRACT_SLICE_S`]; not a setting.
+    pub retract_slice_s: u64,
 }
 
 impl Default for Limits {
@@ -182,6 +199,8 @@ impl Default for Limits {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             max_ocr_input_bytes: DEFAULT_MAX_OCR_INPUT_BYTES,
             docling_ocr_engine: DEFAULT_DOCLING_OCR_ENGINE.to_string(),
+            max_removal_percent: DEFAULT_MAX_REMOVAL_PERCENT,
+            retract_slice_s: RETRACT_SLICE_S,
         }
     }
 }
@@ -236,6 +255,12 @@ impl Limits {
             docling_ocr_engine: get(env, "STRATA_INGEST_DOCLING_OCR_ENGINE")
                 .unwrap_or(DEFAULT_DOCLING_OCR_ENGINE)
                 .to_string(),
+            max_removal_percent: parse(
+                env,
+                "STRATA_INGEST_MAX_REMOVAL_PERCENT",
+                d.max_removal_percent,
+            )?,
+            retract_slice_s: d.retract_slice_s,
         };
         let positive = [
             ("STRATA_INGEST_MAX_UPLOAD_BYTES", limits.max_upload_bytes),
@@ -273,6 +298,11 @@ impl Limits {
                 "STRATA_INGEST_MAX_UPLOAD_BYTES must be <= {STORAGE_SCAN_LIMIT_BYTES} \
                  (storage_service's virus-scan limit)"
             )));
+        }
+        if !(1..=100).contains(&limits.max_removal_percent) {
+            return Err(IngestError::Config(
+                "STRATA_INGEST_MAX_REMOVAL_PERCENT must be 1 to 100".to_string(),
+            ));
         }
         if limits.max_attempts < 1 {
             return Err(IngestError::Config(

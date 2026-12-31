@@ -2,7 +2,7 @@
 //! (plus `download_images: true` and `link_query` / `sort_links_by_score` when asked, see
 //! [`ScrapeOpts`]), licence token as `X-Tenant-Id: Bearer <token>` when configured. Response
 //! fields used (webscraper_service `src/schemas/scrape.py` `ScrapeResponse`): `url`,
-//! `final_url`, `title`, `markdown_content`, `status` (`completed` | `failed` | …), `error`,
+//! `final_url`, `title`, `markdown_content`, `text_content`, `html_content`, `status` (`completed` | `failed` | …), `error`,
 //! `links[].url` and `images[]` (`src`, `alt`, `mime_type`, `content_base64`). The answer is
 //! read up to `MAX_SCRAPE_RESPONSE_BYTES`; a larger one with images is asked for again without.
 
@@ -30,6 +30,10 @@ pub struct Scraped {
     pub final_url: String,
     pub title: Option<String>,
     pub markdown: String,
+    /// All visible text, with the navigation the markdown leaves out.
+    pub text: Option<String>,
+    /// The page has a field to sign in with ([`has_login_field`]).
+    pub login_field: bool,
     /// `links[].url`, in the scraper's order (empty ones dropped).
     pub links: Vec<String>,
     /// `images[]` (only with [`ScrapeOpts::download_images`] do they carry content).
@@ -84,6 +88,10 @@ struct ScrapeResponse {
     final_url: Option<String>,
     title: Option<String>,
     markdown_content: Option<String>,
+    #[serde(default)]
+    text_content: Option<String>,
+    #[serde(default)]
+    html_content: Option<String>,
     status: Option<String>,
     error: Option<String>,
     #[serde(default)]
@@ -263,6 +271,8 @@ impl WebscraperClient {
                 .unwrap_or_else(|| url.to_string()),
             title: r.title.filter(|t| !t.trim().is_empty()),
             markdown,
+            text: r.text_content,
+            login_field: r.html_content.as_deref().is_some_and(has_login_field),
             links: r
                 .links
                 .unwrap_or_default()
@@ -284,6 +294,20 @@ impl WebscraperClient {
                 .collect(),
         })
     }
+}
+
+/// Whether `html` has an input for a password, or for the user name of a sign-in form that asks for
+/// the password on its next page.
+fn has_login_field(html: &str) -> bool {
+    let html = html.to_ascii_lowercase();
+    html.split("<input").skip(1).any(|rest| {
+        let tag = rest.split('>').next().unwrap_or(rest);
+        let tag: String = tag
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'') && !c.is_whitespace())
+            .collect();
+        tag.contains("type=password") || tag.contains("autocomplete=username")
+    })
 }
 
 /// The page is gone at the origin (404, 410).
@@ -329,4 +353,27 @@ fn too_large_answer(url: &str) -> StepError {
 
 fn retryable(message: String) -> StepError {
     step_err(ErrorClass::Retryable, "fetch_unavailable", SERVICE, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_login_field_is_an_input_and_not_a_word() {
+        for html in [
+            r#"<form><INPUT class="x" Type = "password"></form>"#,
+            "<input name=p type='password'/>",
+            r#"<input type="email" autocomplete="username webauthn">"#,
+        ] {
+            assert!(has_login_field(html), "{html}");
+        }
+        for html in [
+            r#"<p>Set type="password" on the field.</p>"#,
+            r#"<input type="email" name="newsletter"> your password"#,
+            "",
+        ] {
+            assert!(!has_login_field(html), "{html}");
+        }
+    }
 }

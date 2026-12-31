@@ -104,6 +104,7 @@ fn step_kinds_round_trip_with_stages() {
         (StepKind::TranscribeSegment, "transcribe_segment", 50),
         (StepKind::Bundle, "bundle", 60),
         (StepKind::Deliver, "deliver", 70),
+        (StepKind::Retract, "retract", 80),
     ];
     for (kind, s, stage) in all {
         assert_eq!(kind.as_str(), s);
@@ -111,6 +112,22 @@ fn step_kinds_round_trip_with_stages() {
         assert_eq!(kind.stage(), stage);
     }
     assert_eq!(StepKind::parse("nope"), None);
+}
+
+/// A newer binary's step, seen during a rollout, does not stop this one's queue.
+#[tokio::test]
+async fn a_step_of_an_unknown_kind_is_left_alone() {
+    let db = TestDb::start().await;
+    let newer = jobs::create(&db.pool, new_job()).await.unwrap();
+    sqlx::query("UPDATE ingest_steps SET kind = 'from_the_future' WHERE job_id = $1")
+        .bind(newer)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let ours = jobs::create(&db.pool, new_job()).await.unwrap();
+    let step = steps::claim_next(&db.pool, MAX).await.unwrap().unwrap();
+    assert_eq!(step.job_id, ours);
+    assert!(steps::claim_next(&db.pool, MAX).await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -63,8 +63,8 @@ Every route below is tenant-scoped: another tenant's job is `404 not_found`.
     and when the last running step has ended the job becomes `cancelled`. A step is never aborted mid-way; a long
     step (convert, up to its deadline) keeps the job `cancelling` until it ends. Poll `GET` for `cancelled`.
   - `cancelling` / `cancelled` → `200`, unchanged (idempotent).
-  - `completed` / `failed` / `rejected` → `409 conflict`. Exception: an ended crawl / sitemap parent (it completes
-    when discovery does) with queued / running children → those children are cancelled, `200`.
+  - `completed` / `failed` / `rejected` → `409 conflict`. Exception: an ended crawl / sitemap parent (without a
+    `source_id` it completes when discovery does) with queued / running children → those children are cancelled, `200`.
   - A crawl / sitemap parent's queued and running children are cancelled with it.
 - `DELETE /api/ingest/jobs/{id}` → `200`
   `{"job_id", "status": <status it had>, "deleted_jobs", "deleted_objects", "document_ids": [...], "documents": "retained"}`.
@@ -189,19 +189,26 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   `allowed_domains` 1..=50 bare hostnames (default: the URL's host; subdomains match), `link_query` (≤ 500 chars,
   passed to webscraper, which then ranks the links). `sitemap`: `max_urls` 1..=1000 (default 200), `include` /
   `exclude` 1..=50 substrings (≤ 200 chars) a URL must contain / must not contain.
-- A site behind a login: `config.auth` `{"type": "bearer" | "basic" | "cookie"}` with `source.credentials.secret`
+- A site behind a login: `config.auth` `{"type": "bearer" | "basic" | "cookie", "marker"?}` with `source.credentials.secret`
   (the token, `user:password`, or the `Cookie` header of a signed-in session); a url request takes the same as
   top-level `auth` and `credentials`. The credential is kept sealed while the run lasts (without the provider key
   setting: `503 provider_key_unconfigured`), sent only to the origin of the given URL, and removed once the parent and
   its children have ended, so retrying an ended run fails with `source_auth`. Links that sign out are not followed.
-  A page that answers with a login page, 401 or 403 is `source_auth`: it never replaces the page's document.
+- A page that answers 401 or 403, or with a login, maintenance or error page under status 200, is `source_auth`: it
+  never replaces the page's document. When that is the start page, the run ends as `source_auth` and changes nothing.
+  With `auth.marker` (≤ 200 chars, a text every signed-in page shows, such as the user's name) every page on the origin
+  of the given URL must contain it. Without one, a page of at most 60 words is refused when its title or first heading
+  is that of a login page (and its HTML has a password or user name field) or of an error page; a page that only mentions
+  login is accepted, and so is a login page asked for by its own address (`…/login`). A login page with nothing but
+  buttons for other sign-in services is not recognised: give such a source a marker.
 - `mapping` is refused; every config problem, a URL the `url`-job guard refuses included, is
   `422 invalid_input`. Nothing is fetched in the request: `202` with the PARENT job (`job_id`, also in `jobs[0]`).
-- The parent's one step, `discover` (deadline 3600 s, retried like any step; when its attempts are used up the
+- The parent's first step, `discover` (deadline 3600 s, retried like any step; when its attempts are used up the
   parent fails), creates one `url` child job per page — same tenant, store, options, `source_id`, `source_run`,
   `topic_keys`, `supersedes` and `provenance`, its
-  `source.parent_job_id` set — then the parent completes. Children run the full url pipeline (page images
-  included) and are listed and retried like any job.
+  `source.parent_job_id` set. Without a `source_id` the parent then completes; with one it stays `running` until
+  every child has ended and its last step, `retract`, has removed the pages that are gone (below). Children run the
+  full url pipeline (page images included) and are listed and retried like any job.
 - crawl: webscraper's `/api/scrape/url` returns one page (its `follow_links` exists only on `/api/scrape/bulk`, and
   that Scrapy crawl still answers with the start page alone, without markdown), so strata-ingest walks breadth
   first over each page's `links[]`: http(s), host in `allowed_domains`, not a binary resource (`.pdf`, images,
@@ -224,11 +231,44 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   last delivered, table `source_items`) goes straight to `deliver` with its earlier bundle: nothing is converted,
   captioned or embedded, and strata records the new run. A sitemap page is not even scraped while its `<lastmod>` is
   the one already read, that moment had passed when it was read, and the read is less than 7 days old.
-- **What a run says about pages it does not deliver.** 404 / 410: the page's job completes with no document. A walk
-  that saw the whole source (`complete: true` in the discover output) names nothing else: pages not found are gone. A
-  walk that did not (a page or URL cap, an unreadable sitemap, an unresolvable host, a refused page) puts the documents
-  of every known page in the parent's `document_ids` (`kept_documents`), so a caller that deletes what the run did not
-  name deletes none of them.
+- **Pages that are gone** (`retract`, jobs with a `source_id`): strata-ingest deletes a page's document from strata by
+  `item_key` and forgets the page once strata has confirmed. Gone is a page that answered 404 / 410 (its own job
+  completes with no document), and, after a walk that saw the whole source (`complete: true`), a page that walk found
+  before and no longer finds. Right before each removal the page is checked again, so one that another run delivered or
+  found meanwhile stays. A page strata does not delete does not stop the others; the step is then retried, and when
+  its attempts are used up the parent fails (`removal_unavailable`, `removal_refused`; `POST …/{id}/retry` resumes it).
+  An attempt ends early after 3 pages in a row that strata could not remove, and the next one starts with other pages.
+  After 10 minutes of removals another `retract` step continues.
+- A run whose pages all completed without a single document fails with `error.code` `no_documents` and removes nothing.
+- A walk is not complete when it reached a page or URL cap, or when a page could not be opened (an error, a refused
+  page, a host that is not public or does not resolve) or a nested sitemap was refused or unreadable. So while a site
+  links to a page that can never be opened, its crawl removes only pages that answer 404 / 410.
+- Each crawl or sitemap of a source, told apart by its URL, filters (`allowed_domains`, `include`, `exclude`),
+  `max_depth` and kind of credential, only removes pages no other one finds. A page a crawl knows that is still linked,
+  but from a page at `max_depth`, stays.
+- A 404 / 410 counts for the page's own address only. When an address that redirected to a page is gone, the page itself
+  is asked for (crawl), or goes once a complete walk does not find it. It counts when the page was read without a
+  credential, last time and now, or when the page was read with one both times and no other crawl or sitemap finds it:
+  many sites answer 404 to a reader who may not see the page.
+- **Pages a run does not find and does not claim**: those of another crawl or sitemap of the source, of a url job, and
+  those delivered before this was recorded (0.1). They are never taken for gone because a walk does not find them. A run
+  asks for them directly, without a credential, when they were last read without one (at most 100 per run, each at most
+  once in 7 days, another crawl's only when it was not delivered for 7 days; `asked` in the discover output). 404 / 410
+  removes the page; any other answer leaves the page and its document as they are.
+- **After a change of URL, filters, depth or kind of credential** the pages only the old crawl or sitemap found stay in
+  strata, and are no longer updated, for as long as they answer, until somebody removes them there
+  (`DELETE /api/sources/{source_id}/documents?item_key=`). `accept_removals` does not remove them: they may belong to
+  another job. `meta.kept` `{"unclaimed", "other_walks"}` counts the pages a run left in place that no crawl or sitemap,
+  or only another one, claims.
+- **Held runs.** A run that would remove more than `MAX_REMOVAL_PERCENT` of the pages its walk covers, and more than 2, removes
+  nothing. It completes with `meta.held` `{"known", "to_remove"}`. To go through with it, send the job again with
+  `"accept_removals": true` next to `source`.
+- The parent's `document_ids` hold the documents of all known pages that its children did not deliver
+  (`kept_documents` in the retract output), so a caller that deletes what the run did not name deletes none of them.
+- **Upgrading from 0.1.** Stop every old replica before the first new one starts (strategy `Recreate`, or scale to 0): an
+  old one fails on each claim while a `retract` step waits. Going back is not possible once the migration has run.
+  Pages of a source that ever used a credential, and pages whose job was deleted, count as signed-in until they are
+  delivered again: if such a page disappears before that, it is kept until somebody removes it.
 - Discovery that finds no page (an empty sitemap, filters that keep nothing, a refused start page) fails the parent
   with `error.code` `no_pages_discovered` (not retried, no children) instead of completing empty: a completed run
   replaces the source's earlier documents downstream (care-bus), and an empty one would wipe them.
@@ -372,7 +412,7 @@ print redacted config, non-zero on error), `migrate` (needs only `STRATA_INGEST_
 | `LICENSE_INTROSPECT_URL` | none = static tokens only | licences service `POST /license/introspect` URL; a bearer matching no `API_TOKENS` entry is introspected as a licence token |
 | `LICENSE_APP_KEYS` | `strata-ingest` | comma-separated app keys whose active licences grant access |
 | `WORKERS` | `4` | |
-| `MAX_UPLOAD_BYTES`, `MAX_PDF_PAGES`, `MAX_AUDIO_SECONDS`, `OCR_MIN_CHARS_PER_PAGE`, `FIGURE_MIN_BYTES`, `MAX_FIGURES_PER_JOB`, `AUDIO_SEGMENT_S`, `MAX_ATTEMPTS`, `MAX_OCR_INPUT_BYTES`, `DOCLING_OCR_ENGINE` | 100 MiB, 500, 14400, 100, 8192, 200, 600, 10, 50 MiB, `easyocr` | `src/limits.rs` |
+| `MAX_UPLOAD_BYTES`, `MAX_PDF_PAGES`, `MAX_AUDIO_SECONDS`, `OCR_MIN_CHARS_PER_PAGE`, `FIGURE_MIN_BYTES`, `MAX_FIGURES_PER_JOB`, `AUDIO_SEGMENT_S`, `MAX_ATTEMPTS`, `MAX_OCR_INPUT_BYTES`, `DOCLING_OCR_ENGINE`, `MAX_REMOVAL_PERCENT` | 100 MiB, 500, 14400, 100, 8192, 200, 600, 10, 50 MiB, `easyocr`, 25 | `src/limits.rs` |
 
 Unprefixed (shared with the other billing emitters):
 

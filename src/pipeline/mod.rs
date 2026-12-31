@@ -7,6 +7,7 @@ pub mod detect;
 pub mod discover;
 pub mod figures;
 pub mod page_images;
+pub mod retract;
 pub mod router;
 pub mod site_auth;
 pub mod steps;
