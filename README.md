@@ -162,6 +162,9 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   or `xlsx` (sheet `sheet`, else the first; dates come out as Excel serial numbers); without `format` the URL's
   `.csv`/`.xlsx` decides. `header_row: false` (datatable only; default true) takes no header: every row is a
   record and the columns are `column_1`, `column_2`, … .
+- `key_field` (optional, needs `source_id`): the field that names a record at the source, such as its primary key. A
+  record whose content changed then replaces its document in place. Every record needs a value and no two the same,
+  else the job fails with `invalid_key_field`. Without it a changed record is a new document.
 - Parsing runs off the async runtime with a 30 s deadline; at most 10,000 records, 1,000 columns, 64 MiB of
   materialised record text (a repeated XLSX shared string counts each time) and Excel's 32,767 characters per cell,
   each enforced while parsing (`too_many_records`, `too_many_columns`, `records_too_large`, `cell_too_large`,
@@ -186,7 +189,13 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   `allowed_domains` 1..=50 bare hostnames (default: the URL's host; subdomains match), `link_query` (≤ 500 chars,
   passed to webscraper, which then ranks the links). `sitemap`: `max_urls` 1..=1000 (default 200), `include` /
   `exclude` 1..=50 substrings (≤ 200 chars) a URL must contain / must not contain.
-- `credentials` / `mapping` are refused; every config problem, a URL the `url`-job guard refuses included, is
+- A site behind a login: `config.auth` `{"type": "bearer" | "basic" | "cookie"}` with `source.credentials.secret`
+  (the token, `user:password`, or the `Cookie` header of a signed-in session); a url request takes the same as
+  top-level `auth` and `credentials`. The credential is kept sealed while the run lasts (without the provider key
+  setting: `503 provider_key_unconfigured`), sent only to the origin of the given URL, and removed once the parent and
+  its children have ended, so retrying an ended run fails with `source_auth`. Links that sign out are not followed.
+  A page that answers with a login page, 401 or 403 is `source_auth`: it never replaces the page's document.
+- `mapping` is refused; every config problem, a URL the `url`-job guard refuses included, is
   `422 invalid_input`. Nothing is fetched in the request: `202` with the PARENT job (`job_id`, also in `jobs[0]`).
 - The parent's one step, `discover` (deadline 3600 s, retried like any step; when its attempts are used up the
   parent fails), creates one `url` child job per page — same tenant, store, options, `source_id`, `source_run`,
@@ -210,6 +219,16 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   a broken nested sitemap skipped); filters, the url-job guard, dedup, `max_urls`. Parsing streams: a document stops
   being read at 50 000 `<loc>`s or as soon as `max_urls` URLs are accepted, and only accepted URLs are kept
   (`locs_read`, `sitemaps_truncated` in the step output). Children scrape their pages themselves.
+- **Syncing again** (jobs with a `source_id`): a page's identity is its final URL (`item_key` at strata), so a changed
+  page replaces its document in place, under the same id. An unchanged page (same title, content and job options as
+  last delivered, table `source_items`) goes straight to `deliver` with its earlier bundle: nothing is converted,
+  captioned or embedded, and strata records the new run. A sitemap page is not even scraped while its `<lastmod>` is
+  the one already read, that moment had passed when it was read, and the read is less than 7 days old.
+- **What a run says about pages it does not deliver.** 404 / 410: the page's job completes with no document. A walk
+  that saw the whole source (`complete: true` in the discover output) names nothing else: pages not found are gone. A
+  walk that did not (a page or URL cap, an unreadable sitemap, an unresolvable host, a refused page) puts the documents
+  of every known page in the parent's `document_ids` (`kept_documents`), so a caller that deletes what the run did not
+  name deletes none of them.
 - Discovery that finds no page (an empty sitemap, filters that keep nothing, a refused start page) fails the parent
   with `error.code` `no_pages_discovered` (not retried, no children) instead of completing empty: a completed run
   replaces the source's earlier documents downstream (care-bus), and an empty one would wipe them.

@@ -14,6 +14,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use chrono::Utc;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -25,6 +26,7 @@ use super::bundle::{
 use super::detect::{self, Detected};
 use super::figures::{self, extract_figures, figure_id, placeholder};
 use super::page_images::inline_page_images;
+use super::site_auth;
 use super::triage::{
     OCR_PAGES_PER_STEP, OcrMode, batch_key, low_text_pages, ocr_batches, split_pages,
 };
@@ -35,12 +37,13 @@ use super::{
 use crate::db::artifacts;
 use crate::db::assets::{self, AssetKind, NewAsset};
 use crate::db::jobs::{self, Job};
+use crate::db::source_items::{self, Item, Pending, Scope};
 use crate::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
 use crate::infra::docling::{DoclingOpts, PAGE_BREAK, PageStat};
 use crate::infra::storage::{ScanVerdict, StorageError};
 use crate::infra::strata::Origin;
-use crate::infra::webscraper::ScrapeOpts;
+use crate::infra::webscraper::{PAGE_GONE, ScrapeOpts};
 use crate::limits::{Limits, MAX_BUNDLE_BYTES};
 use crate::metering::Meter;
 use crate::providers::ocr::OcrInput;
@@ -76,6 +79,15 @@ enum Source {
         /// the original key (`pipeline::discover`): Acquire records it instead of scraping.
         #[serde(default)]
         prefetched: Option<Prefetched>,
+        /// A sitemap child: the page's `<lastmod>`.
+        #[serde(default)]
+        lastmod: Option<String>,
+        /// The credential kind of a site behind a login (`pipeline::site_auth`).
+        #[serde(default)]
+        auth: Option<String>,
+        /// The crawl / sitemap job that found the page.
+        #[serde(default)]
+        parent_job_id: Option<uuid::Uuid>,
     },
     /// A crawl / sitemap parent: its only step is Discover (`pipeline::discover`).
     Crawl {
@@ -107,6 +119,9 @@ struct Prefetched {
     title: Option<String>,
     #[serde(default)]
     images: Option<Value>,
+    /// `source_items::fingerprint` of the page.
+    #[serde(default)]
+    fingerprint: Option<String>,
 }
 
 /// What a crawl child's Acquire found of its prefetched original.
@@ -144,6 +159,12 @@ pub async fn run_step(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
 /// (`page_images`: Convert turns them into figures) and store that markdown as the original; the
 /// upload's scan decides: infected → the job is `rejected` (`infected`, nothing stored) and
 /// nothing follows.
+///
+/// A page of a source (`meta.source_id`) is compared with what was last delivered
+/// (`source_items`): when it is unchanged, by its sitemap `<lastmod>` or by its content, its
+/// bundle goes to Deliver again and no page is converted, captioned or embedded
+/// ([`redeliver`]). A crawl / sitemap page that is gone (404, 410) is forgotten and its job
+/// completes without a document.
 async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let job = load_job(ctx, step).await?;
     let key = original_key(step.tenant, step.job_id);
@@ -189,13 +210,54 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 .map_err(internal)?;
             json!({ "key": key, "bytes": size, "mime": mime, "scan": scan.as_str() })
         }
-        Source::Url { url, prefetched } => {
+        Source::Url {
+            url,
+            prefetched,
+            lastmod,
+            auth,
+            parent_job_id,
+        } => {
+            let scope = Scope::of(&job);
+            let pending = |final_url: &str, fingerprint: String| {
+                Some(Pending {
+                    item_key: source_items::item_key(final_url)?,
+                    url: url.clone(),
+                    fingerprint,
+                    lastmod: lastmod.clone(),
+                    job_id: job.id,
+                    fetched_at: Utc::now(),
+                })
+            };
+            if let (Some(scope), Some(lastmod), None) = (scope, &lastmod, &prefetched)
+                && let Some(item) = source_items::by_url(&ctx.pool, scope, &url)
+                    .await
+                    .map_err(internal)?
+                && item.is_current(lastmod, Utc::now())
+            {
+                let same = Pending {
+                    item_key: item.item_key.clone(),
+                    url: url.clone(),
+                    fingerprint: item.fingerprint.clone(),
+                    lastmod: Some(lastmod.clone()),
+                    job_id: job.id,
+                    fetched_at: item.fetched_at,
+                };
+                if let Some(out) = redeliver(ctx, step, &job, &item, same, "lastmod").await? {
+                    return Ok(out);
+                }
+            }
             let reuse = match &prefetched {
                 Some(p) => reuse_prefetched(ctx, step, &key, p).await?,
                 None => Reuse::Missing,
             };
             match reuse {
                 Reuse::Stored(output) => {
+                    let page = prefetched
+                        .as_ref()
+                        .and_then(|p| pending(&p.final_url, p.fingerprint.clone()?));
+                    if let Some(out) = compare(ctx, step, &job, page).await? {
+                        return Ok(out);
+                    }
                     return Ok((
                         done(output),
                         vec![(StepKind::Scan, String::new(), json!({}))],
@@ -204,16 +266,25 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 Reuse::Infected(signature) => return reject_infected(ctx, step, signature).await,
                 Reuse::Missing => {}
             }
-            let page = ctx
-                .webscraper
-                .scrape_with(
-                    &url,
-                    &ScrapeOpts {
-                        download_images: true,
-                        link_query: None,
-                    },
-                )
-                .await?;
+            let header =
+                site_auth::header_for(ctx, job.tenant, job.id, auth.as_deref(), &url).await?;
+            let opts = ScrapeOpts {
+                download_images: true,
+                link_query: None,
+                header,
+            };
+            let page = match (ctx.webscraper.scrape_with(&url, &opts).await, parent_job_id) {
+                (Err(e), Some(parent)) if e.code == PAGE_GONE => {
+                    if let Some(scope) = scope {
+                        source_items::forget(&ctx.pool, scope, parent, &url)
+                            .await
+                            .map_err(internal)?;
+                    }
+                    return Ok((done(json!({ "gone": true, "url": url })), vec![]));
+                }
+                (page, _) => page?,
+            };
+            site_auth::check_not_login(auth.as_deref(), &url, &page.final_url)?;
             let images = inline_page_images(
                 &page.markdown,
                 &page.final_url,
@@ -226,6 +297,10 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             let size = markdown.len() as u64;
             if size > max {
                 return Err(too_large(size, max));
+            }
+            let print = source_items::fingerprint(page.title.as_deref(), &markdown);
+            if let Some(out) = compare(ctx, step, &job, pending(&page.final_url, print)).await? {
+                return Ok(out);
             }
             let mime = Detected::Markdown.mime();
             let scan = match ctx.storage.upload_bytes(&key, markdown, mime).await {
@@ -270,6 +345,79 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         done(output),
         vec![(StepKind::Scan, String::new(), json!({}))],
     ))
+}
+
+/// Notes `page` as the page this job delivers (`meta.item`). When it is the page last delivered,
+/// with the same options, returns Acquire's result for it ([`redeliver`]). `None`: the page goes
+/// through the pipeline. A job without a source, or a page without a key, is never compared.
+async fn compare(
+    ctx: &Ctx,
+    step: &ClaimedStep,
+    job: &Job,
+    page: Option<Pending>,
+) -> Result<Option<(StepOutput, Vec<(StepKind, String, Value)>)>, StepError> {
+    let (Some(scope), Some(page)) = (Scope::of(job), page) else {
+        return Ok(None);
+    };
+    if let Some(item) = source_items::by_key(&ctx.pool, scope, &page.item_key)
+        .await
+        .map_err(internal)?
+        && item.fingerprint == page.fingerprint
+        && let Some(out) = redeliver(ctx, step, job, &item, page.clone(), "content").await?
+    {
+        return Ok(Some(out));
+    }
+    steps::merge_job_meta(&ctx.pool, step, &json!({ "item": page }))
+        .await
+        .map_err(internal)?;
+    Ok(None)
+}
+
+/// An unchanged page: the bundle of the job that built it goes to Deliver again. strata finds the
+/// text unchanged and embeds nothing, takes this run and its document fields, and creates the
+/// document again should it have been deleted. `None` when the options differ or that job, which
+/// also holds the bundle's figures, is gone.
+async fn redeliver(
+    ctx: &Ctx,
+    step: &ClaimedStep,
+    job: &Job,
+    item: &Item,
+    page: Pending,
+    unchanged_by: &str,
+) -> Result<Option<(StepOutput, Vec<(StepKind, String, Value)>)>, StepError> {
+    let Some(built_by) = item.job_id.filter(|_| item.options == job.options) else {
+        return Ok(None);
+    };
+    let Some(bundle) = artifacts::get(&ctx.pool, built_by, BUNDLE_ARTIFACT)
+        .await
+        .map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    let page = Pending {
+        job_id: built_by,
+        ..page
+    };
+    artifacts::put(&ctx.pool, step, BUNDLE_ARTIFACT, &bundle)
+        .await
+        .map_err(internal)?;
+    let meta = json!({
+        "title": item.title, "final_url": page.item_key, "mime": Detected::Markdown.mime(),
+        "scan": ScanVerdict::Clean.as_str(), "item": page,
+    });
+    steps::merge_job_meta(&ctx.pool, step, &meta)
+        .await
+        .map_err(internal)?;
+    Ok(Some((
+        done(json!({
+            "unchanged": unchanged_by, "built_by": built_by, "final_url": page.item_key,
+        })),
+        vec![(
+            StepKind::Deliver,
+            String::new(),
+            json!({ "bundle_key": BUNDLE_ARTIFACT, "title": item.title }),
+        )],
+    )))
 }
 
 /// A crawl child's prefetched original (module `discover`): infected → the job is rejected like
@@ -2395,6 +2543,9 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         /// A structured-source record's strata metadata.
         #[serde(default)]
         metadata: Option<Value>,
+        /// A structured-source record's name at the source (`source.config.key_field`).
+        #[serde(default)]
+        item_key: Option<String>,
         /// A re-ingest copy's record: its source document's fields (`reingest`).
         #[serde(default)]
         knowledge: Option<Value>,
@@ -2404,6 +2555,7 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         title,
         source,
         metadata,
+        item_key,
         knowledge,
     } = step_input(step)?;
     let job = load_job(ctx, step).await?;
@@ -2422,9 +2574,20 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         .and_then(|k| k.get("source_run"))
         .and_then(Value::as_str)
         .or_else(|| job.meta.get("source_run").and_then(Value::as_str));
+    // The page of a url job (`compare`), else a record's own key, else a copied document's.
+    let page: Option<Pending> = job
+        .meta
+        .get("item")
+        .and_then(|v| Pending::deserialize(v).ok());
+    let item_key = page
+        .as_ref()
+        .map(|p| p.item_key.as_str())
+        .or(item_key.as_deref())
+        .or_else(|| knowledge.as_ref()?.get("item_key")?.as_str());
     let origin = Origin {
         source_id: job.meta.get("source_id").and_then(Value::as_str),
         source_run,
+        item_key,
         metadata: metadata.as_ref(),
         knowledge: knowledge.as_ref(),
     };
@@ -2446,6 +2609,12 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     steps::append_document_id(&ctx.pool, step, d.document_id)
         .await
         .map_err(internal)?;
+    if let (Some(scope), Some(page)) = (Scope::of(&job), &page) {
+        let (title, options) = (title.as_deref(), &job.options);
+        source_items::record(&ctx.pool, scope, page, title, options, d.document_id)
+            .await
+            .map_err(internal)?;
+    }
     Ok((
         done(json!({
             "document_id": d.document_id,

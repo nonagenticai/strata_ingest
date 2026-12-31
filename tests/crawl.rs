@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use common::{FakeStorage, STORAGE_BUCKET, TestDb};
 use strata_ingest::config::{Config, Mode, ProvidersFile, Region, Secret};
-use strata_ingest::db::steps;
+use strata_ingest::db::{source_credentials, steps};
 use strata_ingest::limits::{Limits, SITEMAP_MAX_CHILD_SITEMAPS};
 use strata_ingest::netguard::Resolution;
 use strata_ingest::pipeline::{Ctx, discover};
@@ -32,6 +32,8 @@ use strata_ingest::testutil::spawn;
 use strata_ingest::worker::{WorkerOpts, default_runner, run_workers_with};
 
 const TOKEN: &str = "token-tenant-crawl";
+/// 32 zero bytes, base64: what this test's credentials are sealed with.
+const TEST_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const UNUSED_URL: &str = "http://127.0.0.1:9";
 /// Pinned to the sitemap server.
 const MAPS: &str = "maps.example.test";
@@ -75,6 +77,12 @@ struct Scraper {
     down: HashSet<String>,
     /// URLs answered 503 on their first n requests.
     fail_first: HashMap<String, usize>,
+    /// url → its text, instead of the default one.
+    text: std::sync::Mutex<HashMap<String, String>>,
+    /// url → the error of a failed scrape (`HTTP 404: Not Found`).
+    broken: std::sync::Mutex<HashMap<String, String>>,
+    /// url → where the page redirects to.
+    lands_on: std::sync::Mutex<HashMap<String, String>>,
     hits: std::sync::Mutex<HashMap<String, usize>>,
     bodies: std::sync::Mutex<Vec<Value>>,
 }
@@ -91,6 +99,17 @@ async fn scrape(State(s): State<Arc<Scraper>>, axum::Json(body): axum::Json<Valu
     if s.down.contains(&url) || s.fail_first.get(&url).is_some_and(|n| hit <= *n) {
         return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
     }
+    if let Some(error) = s.broken.lock().unwrap().get(&url) {
+        return axum::Json(json!({
+            "url": url, "final_url": url, "title": null, "markdown_content": "",
+            "status": "failed", "error": error, "links": [], "images": [],
+        }))
+        .into_response();
+    }
+    let text = s.text.lock().unwrap().get(&url).cloned();
+    let text = text.unwrap_or_else(|| format!("The text of {url}."));
+    let landed = s.lands_on.lock().unwrap().get(&url).cloned();
+    let landed = landed.unwrap_or_else(|| url.clone());
     let links: Vec<Value> = s
         .links
         .get(&url)
@@ -100,8 +119,8 @@ async fn scrape(State(s): State<Arc<Scraper>>, axum::Json(body): axum::Json<Valu
         .map(|l| json!({"text": "link", "url": l, "rel": null, "type": "internal", "score": 0.5}))
         .collect();
     axum::Json(json!({
-        "url": url, "final_url": url, "title": format!("Title of {url}"),
-        "markdown_content": format!("# Page\n\nThe text of {url}.\n"),
+        "url": url, "final_url": landed, "title": format!("Title of {url}"),
+        "markdown_content": format!("# Page\n\n{text}\n"),
         "status": "completed", "links": links, "images": [],
     }))
     .into_response()
@@ -185,8 +204,11 @@ async fn sitemap_handler(State(maps): State<Arc<Maps>>, Path(path): Path<String>
 
 type Received = Arc<std::sync::Mutex<Vec<Value>>>;
 
+/// An item (`source_id` + `item_key`) keeps its document id: `existing` for the same text,
+/// `replaced` for another. A document without a key is always `created`.
 async fn strata_mock() -> (String, Received) {
     let received: Received = Arc::default();
+    let items: Arc<std::sync::Mutex<HashMap<String, (Uuid, Value)>>> = Arc::default();
     let out = received.clone();
     let app = Router::new()
         .route(
@@ -208,11 +230,11 @@ async fn strata_mock() -> (String, Received) {
         .route(
             "/api/stores/{id}/documents",
             post(move |axum::Json(body): axum::Json<Value>| {
-                let received = received.clone();
+                let (received, items) = (received.clone(), items.clone());
                 async move {
                     // strata's platform-store licence check (strata_rag `check_platform_license`).
                     let refused = body["provenance"]["license"] == "all-rights-reserved";
-                    received.lock().unwrap().push(body);
+                    received.lock().unwrap().push(body.clone());
                     if refused {
                         return (
                             StatusCode::UNPROCESSABLE_ENTITY,
@@ -221,10 +243,30 @@ async fn strata_mock() -> (String, Received) {
                                  knowledge; allowed (STRATA_PLATFORM_LICENSES): CC-BY-4.0"}})),
                         );
                     }
-                    (
-                        StatusCode::CREATED,
-                        axum::Json(json!({"status": "created", "id": Uuid::now_v7()})),
-                    )
+                    let mut items = items.lock().unwrap();
+                    let known = body.get("item_key").map(|key| {
+                        items
+                            .entry(format!("{} {key}", body["source_id"]))
+                            .or_insert_with(|| (Uuid::now_v7(), Value::Null))
+                    });
+                    let (status, id) = match known {
+                        None => ("created", Uuid::now_v7()),
+                        Some((id, text)) => {
+                            let before = std::mem::replace(text, body["text"].clone());
+                            let status = match before {
+                                Value::Null => "created",
+                                b if b == body["text"] => "existing",
+                                _ => "replaced",
+                            };
+                            (status, *id)
+                        }
+                    };
+                    let code = if status == "created" {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::OK
+                    };
+                    (code, axum::Json(json!({"status": status, "id": id})))
                 }
             }),
         );
@@ -297,7 +339,7 @@ async fn env(scraper: Scraper, max_attempts: i32) -> Env {
             vision: None,
             transcribe: None,
         },
-        provider_key: None,
+        provider_key: Some(Secret::new(TEST_KEY)),
         metering: None,
     };
     let mut ctx = Ctx::with_pool(db.pool.clone(), cfg).unwrap();
@@ -478,6 +520,39 @@ impl Env {
             .unwrap();
         let s = StatusCode::from_u16(r.status().as_u16()).unwrap();
         (s, r.json().await.unwrap())
+    }
+
+    /// The parent's children by URL: the kinds of their steps and their documents.
+    async fn delivered(&self, parent: Uuid) -> HashMap<String, (Vec<String>, Vec<Uuid>)> {
+        sqlx::query(
+            "SELECT j.source->>'url' AS url, j.document_ids,
+                    ARRAY(SELECT s.kind::text FROM ingest_steps s WHERE s.job_id = j.id
+                          ORDER BY s.kind::text) AS kinds
+             FROM ingest_jobs j WHERE j.parent_job_id = $1",
+        )
+        .bind(parent)
+        .fetch_all(&self.db.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get("url"), (r.get("kinds"), r.get("document_ids"))))
+        .collect()
+    }
+
+    /// The item keys known for the source, sorted.
+    async fn items(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT item_key FROM source_items ORDER BY item_key")
+            .fetch_all(&self.db.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Runs `body` as a new parent job to its end, which must be `completed`.
+    async fn sync(&self, body: &Value) -> (Uuid, Value) {
+        let parent = self.accepted(body).await;
+        let view = self.run_to_end(parent).await;
+        assert_eq!(view["status"], "completed", "{view}");
+        (parent, view)
     }
 
     async fn job_count(&self) -> i64 {
@@ -1077,6 +1152,249 @@ async fn sitemap_index_and_urlset_reads_are_bounded() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// syncing a source again
+
+const UNCHANGED: [&str; 2] = ["acquire", "deliver"];
+
+#[tokio::test]
+async fn a_second_crawl_processes_only_the_page_that_changed() {
+    let e = env(site(), 10).await;
+    let body = crawl_body(json!({"url": page("/"), "max_depth": 1}));
+    let (first, _) = e.sync(&body).await;
+    let before = e.delivered(first).await;
+    assert!(
+        before
+            .values()
+            .all(|(kinds, _)| kinds.len() > UNCHANGED.len())
+    );
+
+    let changed = "The text is new.".to_string();
+    e.scraper.text.lock().unwrap().insert(page("/a"), changed);
+    e.received.lock().unwrap().clear();
+    let (second, view) = e.sync(&body).await;
+    let after = e.delivered(second).await;
+    assert_eq!(after.len(), before.len());
+    for (url, (kinds, docs)) in &after {
+        // The same document, changed or not.
+        assert_eq!(docs, &before[url].1, "{url}");
+        assert_eq!(*kinds == UNCHANGED, *url != page("/a"), "{url}: {kinds:?}");
+    }
+    assert_eq!(view["steps"][0]["output"]["complete"], true, "{view}");
+    // Every page is delivered under its key; the unchanged text is the text of the first run.
+    let received = e.received.lock().unwrap().clone();
+    assert_eq!(received.len(), after.len());
+    assert!(
+        received
+            .iter()
+            .all(|b| after.contains_key(b["item_key"].as_str().unwrap()))
+    );
+
+    // A third run compares with the second.
+    let (third, _) = e.sync(&body).await;
+    let again = e.delivered(third).await;
+    assert!(
+        again.values().all(|(kinds, _)| *kinds == UNCHANGED),
+        "{again:?}"
+    );
+}
+
+#[tokio::test]
+async fn other_options_build_an_unchanged_page_again() {
+    let e = env(site(), 10).await;
+    let mut body = crawl_body(json!({"url": page("/"), "max_pages": 1}));
+    e.sync(&body).await;
+    body["options"] = json!({"captions": true});
+    let (second, _) = e.sync(&body).await;
+    let kinds = &e.delivered(second).await[&page("/")].0;
+    assert!(kinds.len() > UNCHANGED.len(), "{kinds:?}");
+}
+
+#[tokio::test]
+async fn a_page_with_an_unchanged_lastmod_is_not_read_again() {
+    let e = env(Scraper::default(), 10).await;
+    let mut body = sitemap_body(json!({"url": e.map("sitemap.xml")}));
+    body["source_id"] = json!("map-1");
+    let (first, _) = e.sync(&body).await;
+    let (second, _) = e.sync(&body).await;
+    let (before, after) = (e.delivered(first).await, e.delivered(second).await);
+    assert_eq!(after.len(), 4);
+    for (url, (kinds, docs)) in &after {
+        assert_eq!(e.hits(url), 1, "{url}");
+        assert_eq!(*kinds, UNCHANGED, "{url}");
+        assert_eq!(docs, &before[url].1, "{url}");
+    }
+
+    // Read too long ago: read again, and found unchanged by its content.
+    sqlx::query("UPDATE source_items SET fetched_at = fetched_at - interval '8 days'")
+        .execute(&e.db.pool)
+        .await
+        .unwrap();
+    let (third, _) = e.sync(&body).await;
+    for (url, (kinds, _)) in &e.delivered(third).await {
+        assert_eq!(e.hits(url), 2, "{url}");
+        assert_eq!(*kinds, UNCHANGED, "{url}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_is_gone_completes_without_a_document() {
+    let e = env(site(), 10).await;
+    let body = crawl_body(json!({"url": page("/"), "max_depth": 1}));
+    e.sync(&body).await;
+    assert!(e.items().await.contains(&page("/a")));
+    let gone = "HTTP 404: Not Found".to_string();
+    e.scraper.broken.lock().unwrap().insert(page("/a"), gone);
+    let (second, view) = e.sync(&body).await;
+    assert_eq!(view["children"]["by_status"]["failed"], 0, "{view}");
+    assert!(e.delivered(second).await[&page("/a")].1.is_empty());
+    assert!(!e.items().await.contains(&page("/a")));
+    assert_eq!(view["document_ids"], json!([]), "{view}");
+}
+
+/// The caller deletes what a completed run does not name: a run that stopped at its page cap
+/// names the documents of the pages it did not reach.
+#[tokio::test]
+async fn a_capped_crawl_keeps_the_documents_of_pages_it_did_not_reach() {
+    let e = env(site(), 10).await;
+    let config = json!({"url": page("/"), "max_depth": 1});
+    let (first, _) = e.sync(&crawl_body(config)).await;
+    let all: HashSet<Uuid> = e
+        .delivered(first)
+        .await
+        .into_values()
+        .flat_map(|d| d.1)
+        .collect();
+    let known = e.items().await;
+
+    // One page short of the whole site: the page left in the queue must count as not reached.
+    let short = crawl_body(json!({"url": page("/"), "max_depth": 1, "max_pages": all.len() - 1}));
+    let (_, view) = e.sync(&short).await;
+    let out = &view["steps"][0]["output"];
+    assert_eq!(out["complete"], false, "{view}");
+    assert_eq!(out["frontier_left"], 1, "{view}");
+    let kept: HashSet<Uuid> = serde_json::from_value(view["document_ids"].clone()).unwrap();
+    assert_eq!(kept, all);
+    assert_eq!(e.items().await, known);
+}
+
+#[tokio::test]
+async fn a_page_no_longer_linked_is_forgotten_after_a_complete_crawl() {
+    let e = env(site(), 10).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    assert!(e.items().await.contains(&page("/c")));
+    // Depth 1 does not find /c and /e, and finds everything it looks for.
+    let (_, view) = e
+        .sync(&crawl_body(json!({"url": page("/"), "max_depth": 1})))
+        .await;
+    assert_eq!(view["steps"][0]["output"]["complete"], true, "{view}");
+    assert!(!e.items().await.contains(&page("/c")));
+    assert_eq!(view["document_ids"], json!([]), "{view}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// a site behind a login
+
+const SESSION: &str = "session=never-stored-4be1";
+
+fn signed_in(config: Value) -> Value {
+    let mut body = crawl_body(config);
+    body["source"]["config"]["auth"] = json!({"type": "cookie"});
+    body["source"]["credentials"] = json!({"secret": SESSION});
+    body
+}
+
+#[tokio::test]
+async fn a_credential_goes_to_its_origin_only_and_is_removed_with_the_run() {
+    let e = env(site(), 10).await;
+    let (parent, view) = e
+        .sync(&signed_in(json!({"url": page("/"), "max_depth": 1})))
+        .await;
+    for body in e.scraper.bodies.lock().unwrap().iter() {
+        let own = body["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{SITE}/"));
+        let sent = body["headers"]["cookie"] == SESSION;
+        assert_eq!(sent, own, "{}", body["url"]);
+    }
+    assert!(!view.to_string().contains(SESSION));
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ingest_jobs j JOIN ingest_steps s ON s.job_id = j.id
+         WHERE strpos(j::text || s::text, $1) > 0",
+    )
+    .bind(SESSION)
+    .fetch_one(&e.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+
+    let held = "SELECT count(*) FROM source_credentials WHERE job_id = $1";
+    source_credentials::sweep(&e.db.pool).await.unwrap();
+    let left: i64 = sqlx::query_scalar(held)
+        .bind(parent)
+        .fetch_one(&e.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_credential_stays_while_a_child_is_open() {
+    let e = env(site(), 10).await;
+    let parent = e.accepted(&signed_in(json!({"url": page("/")}))).await;
+    let child = e
+        .accepted(&json!({"store_id": leaf(), "url": page("/a")}))
+        .await;
+    let end = "UPDATE ingest_jobs SET status = 'completed' WHERE id = $1";
+    let pool = &e.db.pool;
+    sqlx::query("UPDATE ingest_jobs SET parent_job_id = $1 WHERE id = $2")
+        .bind(parent)
+        .bind(child)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(end).bind(parent).execute(pool).await.unwrap();
+    assert_eq!(source_credentials::sweep(pool).await.unwrap(), 0);
+    // The child reads with its parent's credential.
+    let held = source_credentials::of_job(pool, child).await.unwrap();
+    assert_eq!(held.expect("still held").0, parent);
+    sqlx::query(end).bind(child).execute(pool).await.unwrap();
+    assert_eq!(source_credentials::sweep(pool).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_expired_session_never_replaces_pages_with_the_login_form() {
+    let e = env(site(), 10).await;
+    let body = signed_in(json!({"url": page("/"), "max_depth": 1}));
+    let (first, _) = e.sync(&body).await;
+    let docs = e.delivered(first).await[&page("/a")].1.clone();
+    let login = page("/login?next=/a");
+    e.scraper
+        .lands_on
+        .lock()
+        .unwrap()
+        .insert(page("/a"), login.clone());
+    e.received.lock().unwrap().clear();
+    let (second, view) = e.sync(&body).await;
+    let out = &view["steps"][0]["output"];
+    assert_eq!(
+        (&out["skipped_refused"], &out["complete"]),
+        (&json!(1), &json!(false)),
+        "{view}"
+    );
+    assert!(!e.delivered(second).await.contains_key(&page("/a")));
+    let kept: Vec<Uuid> = serde_json::from_value(view["document_ids"].clone()).unwrap();
+    assert!(kept.contains(&docs[0]));
+
+    // The start page itself: the run fails, and a failed run replaces nothing.
+    e.scraper.lands_on.lock().unwrap().insert(page("/"), login);
+    let parent = e.accepted(&body).await;
+    let view = e.run_to_end(parent).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert_eq!(view["error"]["code"], "source_auth", "{view}");
+}
+
+// ---------------------------------------------------------------------------------------------
 // validation
 
 #[tokio::test]
@@ -1104,7 +1422,13 @@ async fn invalid_discovery_configs_are_422_and_store_nothing() {
     ];
     let mut with_credentials = crawl_body(json!({"url": url}));
     with_credentials["source"]["credentials"] = json!({"secret": "never-echoed-7c1"});
+    bodies.push(with_credentials.clone());
+    // `auth` and `credentials` go together, and the type is one of three.
+    with_credentials["source"]["config"]["auth"] = json!({"type": "digest"});
+    bodies.push(with_credentials.clone());
+    with_credentials["source"]["config"]["auth"] = json!("never-echoed-7c1");
     bodies.push(with_credentials);
+    bodies.push(crawl_body(json!({"url": url, "auth": {"type": "bearer"}})));
     let mut with_mapping = sitemap_body(json!({"url": url}));
     with_mapping["mapping"] = json!([{"source_field": "a", "entity": "E", "attribute": "a"}]);
     bodies.push(with_mapping);

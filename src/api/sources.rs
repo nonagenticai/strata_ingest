@@ -43,11 +43,13 @@ use crate::limits::{
 use crate::netguard;
 use crate::pipeline::Ctx;
 use crate::pipeline::discover::{CrawlConfig, Discovery, SitemapConfig};
+use crate::pipeline::site_auth::{self, SiteAuthIn};
 use crate::sources::fetch::{self, Auth};
 use crate::sources::records::{csv_records_with, json_records_with};
 use crate::sources::xlsx::xlsx_records_with;
 use crate::sources::{
-    MAX_MAPPINGS, MAX_NAME_CHARS, Mapping, PARSE_TIMEOUT, ParseLimits, Record, SourceError, render,
+    MAX_MAPPINGS, MAX_NAME_CHARS, Mapping, PARSE_TIMEOUT, ParseLimits, Record, SourceError,
+    record_keys, render,
 };
 
 /// The `source.kind`s this service ingests: structured (`api`, `datatable`) and discovery
@@ -115,6 +117,10 @@ struct ConfigIn {
     /// Datatable only: whether the first non-empty row is the header (default true).
     #[serde(default)]
     header_row: Option<bool>,
+    /// The field that names a record at the source (a primary key). A record whose content
+    /// changed then replaces its document in place.
+    #[serde(default)]
+    key_field: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,8 +150,13 @@ fn take_credentials(body: &mut Map<String, Value>) -> Result<Option<Secret>> {
         .get_mut("source")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| bad("`source` must be an object"))?;
-    let shape = || bad("`source.credentials` must be null or {\"secret\": \"<non-empty string>\"}");
-    match source.remove("credentials") {
+    take_secret(source)
+}
+
+/// Takes `credentials` out of `holder` (`source`, or the body of a url request).
+pub(super) fn take_secret(holder: &mut Map<String, Value>) -> Result<Option<Secret>> {
+    let shape = || bad("`credentials` must be null or {\"secret\": \"<non-empty string>\"}");
+    match holder.remove("credentials") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(mut o)) => {
             let secret = match o.remove("secret") {
@@ -375,6 +386,13 @@ pub(super) async fn source_job(
     let url = netguard::check_url(&b.source.config.url)?;
     let format = format_of(kind, &b.source.config, &url)?;
     let auth = auth_of(b.source.config.auth.as_ref(), secret)?;
+    let key_field = b.source.config.key_field.as_deref().map(str::trim);
+    if let Some(f) = key_field {
+        check_name("key_field", f)?;
+        if b.source_id.is_none() {
+            return Err(bad("`source.config.key_field` needs a `source_id`"));
+        }
+    }
     let mapping = check_mapping(&b.mapping)?;
     let source_id = parse_source_id(b.source_id)?;
     let source_run = parse_source_run(b.source_run, source_id.as_deref())?;
@@ -398,6 +416,9 @@ pub(super) async fn source_job(
         },
         "mapping": mapping,
     });
+    if let Some(f) = key_field {
+        stored["key_field"] = json!(f);
+    }
     if let Some(f) = format {
         stored["format"] = json!(if f == Format::Csv { "csv" } else { "xlsx" });
         stored["sheet"] = json!(sheet);
@@ -413,8 +434,13 @@ pub(super) async fn source_job(
     // Every record's document gets the source's topic_keys / supersedes / provenance.
     fields.insert_into(&mut meta);
     let id = Uuid::now_v7();
-    let (records, content_type) =
-        match records_of(ctx, &url, &auth, format, sheet, header_row).await {
+    let (records, names, content_type) =
+        match records_of(ctx, &url, &auth, format, sheet, header_row)
+            .await
+            .and_then(|(records, ct)| {
+                let names = key_field.map(|f| record_keys(&records, f)).transpose()?;
+                Ok((records, names, ct))
+            }) {
             Ok(r) => r,
             Err(e) => {
                 drop(auth);
@@ -443,13 +469,15 @@ pub(super) async fn source_job(
         .enumerate()
         .map(|(i, r)| {
             let n = i + 1;
-            let doc = render(r, &mapping, n, noun, label.as_str(), source_id.as_deref());
+            let name = names.as_ref().map(|v| v[i].as_str());
+            let (label, sid) = (label.as_str(), source_id.as_deref());
+            let doc = render(r, &mapping, n, noun, label, sid, name);
             let key = format!("{n:06}");
             let artifact = format!("record/{key}.md");
             RecordDelivery {
                 input: json!({
                     "bundle_key": artifact, "title": doc.title, "source": doc.source,
-                    "metadata": doc.metadata,
+                    "metadata": doc.metadata, "item_key": name,
                 }),
                 key,
                 artifact,
@@ -627,6 +655,7 @@ fn crawl_config(config: Value) -> Result<CrawlConfig> {
         max_pages,
         allowed_domains,
         link_query,
+        auth: None,
     })
 }
 
@@ -653,6 +682,7 @@ fn sitemap_config(config: Value) -> Result<SitemapConfig> {
         max_urls,
         include,
         exclude,
+        auth: None,
     })
 }
 
@@ -667,34 +697,45 @@ fn sitemap_config(config: Value) -> Result<SitemapConfig> {
 /// ```
 ///
 /// Nothing is fetched here: the job's Discover step finds the pages and creates one url child job
-/// each (`pipeline::discover`). `credentials` and `mapping` belong to api / datatable sources (a
-/// non-null one is 422, its value never echoed); every config problem (unknown field, range,
-/// a URL the url-job guard refuses) is 422 `invalid_input`; options / source_id / source_run /
-/// store as for every job.
+/// each (`pipeline::discover`). A site behind a login takes `config.auth` `{"type": "bearer" |
+/// "basic" | "cookie"}` with `credentials.secret` (`pipeline::site_auth`; never echoed). `mapping`
+/// belongs to api / datatable sources (a non-null one is 422); every config problem (unknown
+/// field, range, a URL the url-job guard refuses) is 422 `invalid_input`; options / source_id /
+/// source_run / store as for every job.
 async fn discovery_job(ctx: &Ctx, tenant: Uuid, mut body: Value) -> Result<(Uuid, &'static str)> {
     let obj = body
         .as_object_mut()
         .ok_or_else(|| bad("the body must be a JSON object"))?;
-    // A credential has no use here: refused before anything parses (and could echo) it.
-    let source = obj
+    // First: the credential leaves the body, so nothing below can echo it.
+    let secret = take_credentials(obj)?;
+    let auth = match obj
         .get_mut("source")
+        .and_then(|s| s.get_mut("config"))
         .and_then(Value::as_object_mut)
-        .ok_or_else(|| bad("`source` must be an object"))?;
-    match source.remove("credentials") {
-        None | Some(Value::Null) => {}
-        Some(_) => {
+        .and_then(|c| c.remove("auth"))
+    {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value::<SiteAuthIn>(v).map_err(|_| {
+            invalid("`source.config.auth` must be {\"type\": \"bearer|basic|cookie\"}")
+        })?),
+    };
+    let auth = match (auth, secret) {
+        (None, None) => None,
+        (Some(a), Some(s)) => Some((a, s)),
+        _ => {
             return Err(invalid(
-                "`source.credentials` is for api and datatable sources only",
+                "`source.config.auth` {\"type\": \"bearer|basic|cookie\"} and \
+                 `source.credentials` {\"secret\": \"…\"} go together",
             ));
         }
-    }
+    };
     match obj.remove("mapping") {
         None | Some(Value::Null) => {}
         Some(_) => return Err(invalid("`mapping` is for api and datatable sources only")),
     }
     let b: DiscoveryJobIn =
         serde_json::from_value(body).map_err(|e| invalid(format!("invalid body: {e}")))?;
-    let discovery = match b.source.kind.as_str() {
+    let mut discovery = match b.source.kind.as_str() {
         "crawl" => Discovery::Crawl(crawl_config(b.source.config)?),
         "sitemap" => Discovery::Sitemap(sitemap_config(b.source.config)?),
         other => {
@@ -710,8 +751,21 @@ async fn discovery_job(ctx: &Ctx, tenant: Uuid, mut body: Value) -> Result<(Uuid
     let fields = DocFields::parse(b.topic_keys, b.supersedes, b.provenance)?;
     validate_store(ctx, tenant, b.store_id).await?;
     super::store_providers::record_lineage(ctx, tenant, b.store_id).await?;
-    let stored = serde_json::to_value(&discovery).map_err(|e| invalid(e.to_string()))?;
     let id = Uuid::now_v7();
+    let credential = match auth {
+        None => None,
+        Some((a, secret)) => {
+            let (url, kind) = match &mut discovery {
+                Discovery::Crawl(c) => (&c.url, &mut c.auth),
+                Discovery::Sitemap(c) => (&c.url, &mut c.auth),
+            };
+            let url = discovery_url(url)?;
+            let sealed = site_auth::seal(ctx, tenant, id, &url, &a, &secret)?;
+            *kind = Some(a.kind);
+            Some(sealed)
+        }
+    };
+    let stored = serde_json::to_value(&discovery).map_err(|e| invalid(e.to_string()))?;
     let new = NewJob {
         tenant,
         store_id: b.store_id,
@@ -721,6 +775,6 @@ async fn discovery_job(ctx: &Ctx, tenant: Uuid, mut body: Value) -> Result<(Uuid
     // Every page's child job inherits these (`jobs::add_children`).
     let mut meta = initial_meta(source_id.as_deref(), source_run.as_deref());
     fields.add_to(&mut meta);
-    jobs::create_discovery(&ctx.pool, id, new, &meta).await?;
+    jobs::create_discovery(&ctx.pool, id, new, &meta, credential.as_ref()).await?;
     Ok((id, "queued"))
 }

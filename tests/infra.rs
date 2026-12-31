@@ -1032,7 +1032,7 @@ async fn webscraper_download_images_refusal_falls_back_without_images() {
             "https://example.com/a",
             &ScrapeOpts {
                 download_images: true,
-                link_query: None,
+                ..ScrapeOpts::default()
             },
         )
         .await
@@ -1063,7 +1063,7 @@ async fn webscraper_other_422_does_not_retry() {
             "https://example.com/a",
             &ScrapeOpts {
                 download_images: true,
-                link_query: None,
+                ..ScrapeOpts::default()
             },
         )
         .await
@@ -1261,6 +1261,7 @@ async fn strata_delivery_carries_source_id_and_metadata() {
             &Origin {
                 source_id: Some("src-1"),
                 source_run: Some("run-7"),
+                item_key: Some("https://x.eu/a"),
                 metadata: Some(&meta),
                 knowledge: None,
             },
@@ -1287,7 +1288,7 @@ async fn strata_delivery_carries_source_id_and_metadata() {
     assert_eq!(
         body,
         json!({"text": "t", "source": "s", "source_id": "src-1", "source_run": "run-7",
-               "metadata": meta})
+               "item_key": "https://x.eu/a", "metadata": meta})
     );
     let alone: Value = serde_json::from_slice(&cap[1].1).unwrap();
     assert_eq!(alone, json!({"text": "t", "source": "s"}));
@@ -1316,6 +1317,7 @@ async fn strata_delivery_carries_a_reingest_copys_knowledge_fields() {
             &Origin {
                 source_id: Some("src-1"),
                 source_run: None,
+                item_key: None,
                 metadata: Some(&record_meta),
                 knowledge: Some(&knowledge),
             },

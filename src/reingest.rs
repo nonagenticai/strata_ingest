@@ -605,6 +605,9 @@ pub fn knowledge_of(d: &StoreDocument) -> Value {
     if let Some(run) = &d.source_run {
         k.insert("source_run".into(), json!(run));
     }
+    if let Some(name) = &d.item_key {
+        k.insert("item_key".into(), json!(name));
+    }
     k.insert("metadata".into(), Value::Object(d.metadata.clone()));
     if !d.topic_keys.is_empty() {
         k.insert("topic_keys".into(), json!(d.topic_keys));

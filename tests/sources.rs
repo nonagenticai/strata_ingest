@@ -858,6 +858,33 @@ async fn csv_without_a_header_row_names_columns_by_position() {
 }
 
 #[tokio::test]
+async fn a_key_field_names_each_record_at_the_source() {
+    let e = env().await;
+    let mut body = api_body(&e, "open", json!({"type": "none"}), Value::Null);
+    body["source"]["config"]["key_field"] = json!("customer_id");
+    let (id, _) = e.accepted(&body).await;
+    let v = e.run_to_end(id).await;
+    assert_eq!(v["status"], "completed", "{v}");
+    let received = e.received.lock().await.clone();
+    let mut names: Vec<&str> = received
+        .iter()
+        .map(|b| b["item_key"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["C-1", "C-2"]);
+
+    // Two rows of the table have customer C-1: which one is it?
+    let mut table = table_body(e.src("customers.csv"), Some("csv"), None);
+    table["source_id"] = json!("table-1");
+    table["source"]["config"]["key_field"] = json!("customer_id");
+    let (id, _) = e.accepted(&table).await;
+    let v = e.job(id).await;
+    assert_eq!(v["status"], "failed", "{v}");
+    assert_eq!(v["error"]["code"], "invalid_key_field", "{v}");
+    assert_eq!(e.received.lock().await.len(), 2);
+}
+
+#[tokio::test]
 async fn header_row_on_an_api_source_is_400() {
     let e = env().await;
     for v in [json!(true), json!(false)] {

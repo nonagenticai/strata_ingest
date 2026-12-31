@@ -2,7 +2,8 @@
 //! `StoreView` with `kind` = `"leaf"` | `"router"` and `parent_id` (404 unknown); `POST /api/stores/{id}/documents`
 //! with JSON `{text, source, title?, source_id?, metadata?}` (strata_rag 6c6cf8d: `source_id`
 //! 1..=200 chars, `metadata` an object of at most 64 KiB) → 201 `{status: "created", id, …}` or 200
-//! `{status: "existing", id, …}` for a duplicate (same content hash in that leaf). Errors are
+//! `{status: "existing", id, …}` for a duplicate (same content hash in that leaf), or
+//! `{status: "replaced", id, …}` for an item (`source_id` + `item_key`) whose text changed. Errors are
 //! `{"error": {"code", "message"}}`: 409 `leaf_full` (also `conflict`, `embed_model_mismatch`),
 //! 422 `invalid_target` (router) / `invalid_input`, 413 `payload_too_large`, 404 `not_found`.
 //! Bearer auth; request bodies are capped at 16 MiB. Every call carries `X-Tenant-Id: <tenant uuid>`
@@ -46,6 +47,9 @@ pub struct Origin<'a> {
     pub source_id: Option<&'a str>,
     /// The sync run (`prune?except_run=`); sent only with a `source_id` (strata refuses it alone).
     pub source_run: Option<&'a str>,
+    /// The item's stable name at the source; sent only with a `source_id`. strata then replaces
+    /// the item's document in place, keeping its id and the vectors of unchanged chunks.
+    pub item_key: Option<&'a str>,
     pub metadata: Option<&'a serde_json::Value>,
     /// A re-ingest copy's source document (`reingest::knowledge_of`): its `metadata`
     /// (replacing `metadata`), `topic_keys`, `supersedes` and `provenance`, carried onto the copy.
@@ -107,6 +111,8 @@ pub struct StoreDocument {
     pub source_id: Option<String>,
     #[serde(default)]
     pub source_run: Option<String>,
+    #[serde(default)]
+    pub item_key: Option<String>,
     #[serde(default)]
     pub metadata: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
@@ -381,6 +387,9 @@ impl StrataClient {
             if let Some(run) = origin.source_run {
                 body["source_run"] = json!(run);
             }
+            if let Some(name) = origin.item_key {
+                body["item_key"] = json!(name);
+            }
         }
         if let Some(m) = origin.metadata {
             body["metadata"] = m.clone();
@@ -437,7 +446,7 @@ impl StrataClient {
                 )
             })?;
             return match o.status.as_str() {
-                "created" | "existing" => Ok(Delivered {
+                "created" | "existing" | "replaced" => Ok(Delivered {
                     document_id: o.id,
                     duplicate: o.status == "existing",
                 }),

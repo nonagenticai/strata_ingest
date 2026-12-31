@@ -14,6 +14,8 @@ pub mod assets;
 pub mod jobs;
 pub mod outbox;
 pub mod providers;
+pub mod source_credentials;
+pub mod source_items;
 pub mod steps;
 pub mod store_providers;
 

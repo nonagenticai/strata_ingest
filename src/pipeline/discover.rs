@@ -49,14 +49,16 @@ use uuid::Uuid;
 
 use super::detect::Detected;
 use super::page_images::inline_page_images;
+use super::site_auth;
 use super::steps::StepResult;
 use super::{Ctx, original_key};
 use crate::db::artifacts;
 use crate::db::jobs::{self, Job, NewChild};
+use crate::db::source_items::{self, Scope};
 use crate::db::steps::{ClaimedStep, StepOutput};
 use crate::error::{IngestError, StepError};
 use crate::infra::storage::StorageError;
-use crate::infra::webscraper::ScrapeOpts;
+use crate::infra::webscraper::{PAGE_GONE, SITE_UNAVAILABLE, SOURCE_AUTH, ScrapeOpts};
 use crate::limits::{
     CRAWL_MAX_LINKS_PER_PAGE, SITEMAP_MAX_BYTES, SITEMAP_MAX_CHILD_SITEMAPS, SITEMAP_MAX_ENTRIES,
     SITEMAP_MAX_FETCHES, SITEMAP_MAX_LEVELS,
@@ -82,6 +84,9 @@ pub struct CrawlConfig {
     pub allowed_domains: Vec<String>,
     #[serde(default)]
     pub link_query: Option<String>,
+    /// The credential kind of a site behind a login (`pipeline::site_auth`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +97,9 @@ pub struct SitemapConfig {
     pub include: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// The credential kind of a site behind a login (`pipeline::site_auth`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 /// A child's id: a UUIDv8 over sha256(parent id, page URL), so a retried Discover derives the
@@ -175,8 +183,9 @@ fn skipped_resource(u: &url::Url) -> bool {
 }
 
 /// The links of a page the crawl may follow (module docs), normalised, deduplicated, in page
-/// order, at most [`CRAWL_MAX_LINKS_PER_PAGE`].
-fn crawl_links(raw: &[String], allowed: &[String]) -> Vec<String> {
+/// order, at most [`CRAWL_MAX_LINKS_PER_PAGE`]. `signed_in`: a link that ends the session is not
+/// followed.
+fn crawl_links(raw: &[String], allowed: &[String], signed_in: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for link in raw {
@@ -187,7 +196,10 @@ fn crawl_links(raw: &[String], allowed: &[String]) -> Vec<String> {
             continue;
         };
         let u = normalize(&u);
-        if !host_allowed(&u, allowed) || skipped_resource(&u) {
+        if !host_allowed(&u, allowed)
+            || skipped_resource(&u)
+            || (signed_in && site_auth::is_logout(&u))
+        {
             continue;
         }
         let s = u.to_string();
@@ -202,18 +214,15 @@ async fn crawl(ctx: &Ctx, step: &ClaimedStep, parent: &Job, cfg: &CrawlConfig) -
     let start = netguard::check_url(&cfg.url)
         .map_err(|e| err(ErrorClass::InvalidRequest, "invalid_source", e.to_string()))?;
     let start = normalize(&start).to_string();
-    let opts = ScrapeOpts {
-        download_images: true,
-        link_query: cfg.link_query.clone(),
-    };
     let mut queue: VecDeque<(String, u32)> = VecDeque::from([(start.clone(), 0)]);
     let mut seen: HashSet<String> = HashSet::from([start]);
+    let mut found: Vec<String> = Vec::new();
     let (mut pages, mut prefetched, mut replayed, mut created) = (0usize, 0usize, 0usize, 0u64);
-    let (mut skipped_unsafe, mut skipped_unresolvable) = (0usize, 0usize);
-    while let Some((url, depth)) = queue.pop_front() {
-        if pages >= cfg.max_pages {
-            break;
-        }
+    let (mut skipped_unsafe, mut skipped_unresolvable, mut skipped_refused) = (0usize, 0, 0);
+    // The cap is checked before a page is taken: what stays in the queue was not opened.
+    while pages + skipped_refused < cfg.max_pages
+        && let Some((url, depth)) = queue.pop_front()
+    {
         let child = child_id(parent.id, &url);
         let rkey = format!("discover/{child}.json");
         let record: PageRecord = match artifacts::get(&ctx.pool, parent.id, &rkey)
@@ -251,8 +260,16 @@ async fn crawl(ctx: &Ctx, step: &ClaimedStep, parent: &Job, cfg: &CrawlConfig) -
                         continue;
                     }
                 }
-                let (record, source) =
-                    scrape_page(ctx, parent, child, &url, depth, cfg, &opts).await?;
+                let scraped = scrape_page(ctx, parent, child, &url, depth, cfg).await;
+                let (record, source) = match scraped {
+                    // A page this reader may not see: whatever is known of it stays.
+                    Err(e) if depth > 0 && e.code == SOURCE_AUTH => {
+                        tracing::info!(job = %parent.id, url = %url, "crawl page skipped: access refused");
+                        skipped_refused += 1;
+                        continue;
+                    }
+                    r => r?,
+                };
                 let body = serde_json::to_string(&record)
                     .map_err(|e| internal(IngestError::InvalidInput(e.to_string())))?;
                 created += jobs::add_children(
@@ -271,8 +288,10 @@ async fn crawl(ctx: &Ctx, step: &ClaimedStep, parent: &Job, cfg: &CrawlConfig) -
         if record.prefetched {
             prefetched += 1;
         }
+        found.push(url);
         if let Some(f) = &record.final_url {
             seen.insert(f.clone());
+            found.push(f.clone());
         }
         if depth < cfg.max_depth {
             for link in &record.links {
@@ -288,6 +307,9 @@ async fn crawl(ctx: &Ctx, step: &ClaimedStep, parent: &Job, cfg: &CrawlConfig) -
              {skipped_unresolvable} unresolvable)"
         )));
     }
+    // A page that was not opened may link to pages nobody else links to.
+    let complete = queue.is_empty() && skipped_unresolvable == 0 && skipped_refused == 0;
+    let kept = finish_walk(ctx, parent, &found, complete).await?;
     Ok((
         done(json!({
             "kind": "crawl",
@@ -298,10 +320,30 @@ async fn crawl(ctx: &Ctx, step: &ClaimedStep, parent: &Job, cfg: &CrawlConfig) -
             "children_created": created,
             "skipped_unsafe": skipped_unsafe,
             "skipped_unresolvable": skipped_unresolvable,
+            "skipped_refused": skipped_refused,
             "frontier_left": queue.len(),
+            "complete": complete,
+            "kept_documents": kept,
         })),
         vec![],
     ))
+}
+
+/// Compares the pages found with the source's known pages (`source_items::finish_walk`): after a
+/// complete walk the others are gone; after a walk that stopped short (a cap, an unreadable part)
+/// the parent keeps their documents. Returns how many it keeps.
+async fn finish_walk(
+    ctx: &Ctx,
+    parent: &Job,
+    found: &[String],
+    complete: bool,
+) -> Result<u64, StepError> {
+    let Some(scope) = Scope::of(parent) else {
+        return Ok(0);
+    };
+    source_items::finish_walk(&ctx.pool, scope, parent, found, complete)
+        .await
+        .map_err(internal)
 }
 
 /// What [`page_host`] found.
@@ -341,9 +383,17 @@ async fn scrape_page(
     url: &str,
     depth: u32,
     cfg: &CrawlConfig,
-    opts: &ScrapeOpts,
 ) -> Result<(PageRecord, Value), StepError> {
     let mut source = json!({ "kind": "url", "url": url, "parent_job_id": parent.id });
+    let auth = cfg.auth.as_deref();
+    if let Some(auth) = auth {
+        source["auth"] = json!(auth);
+    }
+    let opts = ScrapeOpts {
+        download_images: true,
+        link_query: cfg.link_query.clone(),
+        header: site_auth::header_for(ctx, parent.tenant, parent.id, auth, url).await?,
+    };
     let deferred = |code: &str| PageRecord {
         url: url.to_string(),
         depth,
@@ -352,16 +402,22 @@ async fn scrape_page(
         final_url: None,
         error: Some(code.to_string()),
     };
-    let page = match ctx.webscraper.scrape_with(url, opts).await {
+    let page = match ctx.webscraper.scrape_with(url, &opts).await {
         Ok(p) => p,
-        Err(e) if e.class == ErrorClass::Retryable => return Err(e),
+        // Without its start page there is no crawl.
+        Err(e) if depth == 0 && matches!(e.code.as_str(), PAGE_GONE | SITE_UNAVAILABLE) => {
+            return Err(e);
+        }
+        Err(e) if e.code == SOURCE_AUTH => return Err(e),
+        Err(e) if e.class == ErrorClass::Retryable && e.code != SITE_UNAVAILABLE => return Err(e),
         Err(e) => {
             tracing::info!(job = %parent.id, url, code = %e.code, "crawl page not scraped; its child will try");
             return Ok((deferred(e.code.as_str()), source));
         }
     };
+    site_auth::check_not_login(auth, url, &page.final_url)?;
     let links = if depth < cfg.max_depth {
-        crawl_links(&page.links, &cfg.allowed_domains)
+        crawl_links(&page.links, &cfg.allowed_domains, auth.is_some())
     } else {
         vec![]
     };
@@ -385,6 +441,7 @@ async fn scrape_page(
         r.final_url = final_url;
         return Ok((r, source));
     }
+    let fingerprint = source_items::fingerprint(page.title.as_deref(), &markdown);
     let key = original_key(parent.tenant, child);
     let prefetched = match ctx
         .storage
@@ -393,7 +450,7 @@ async fn scrape_page(
     {
         Ok(up) => json!({
             "bytes": size, "scan": up.verdict().as_str(), "final_url": page.final_url,
-            "title": page.title, "images": report,
+            "title": page.title, "images": report, "fingerprint": fingerprint,
         }),
         // Nothing was stored; the child is rejected as `infected` by its Acquire.
         Err(StorageError::Infected(signature)) => json!({
@@ -425,6 +482,13 @@ async fn scrape_page(
 pub enum SitemapKind {
     Index,
     Urls,
+}
+
+/// The element of a sitemap entry being read.
+#[derive(Debug, Clone, Copy)]
+enum Field {
+    Loc,
+    Lastmod,
 }
 
 /// How far [`parse_sitemap`] read a document.
@@ -470,19 +534,23 @@ fn sitemap_too_large() -> StepError {
 }
 
 /// Parses a sitemap document (UTF-8 XML, namespaces ignored), streaming: every non-empty `<loc>`
-/// is handed to `on_loc` as it is read, which answers whether to read on. At most `max_locs`
-/// `<loc>`s are read. Nothing is collected here: the caller keeps what it accepts.
+/// is handed to `on_loc` with its entry's `<lastmod>` when the entry ends, which answers whether
+/// to read on. An entry has one `<loc>`: the first (an image extension's `<image:loc>` is not a
+/// page). At most `max_locs` `<loc>`s are read. Nothing is collected here: the caller keeps what
+/// it accepts.
 pub fn parse_sitemap(
     body: &[u8],
     max_locs: usize,
-    mut on_loc: impl FnMut(SitemapKind, &str) -> bool,
+    mut on_loc: impl FnMut(SitemapKind, &str, Option<&str>) -> bool,
 ) -> Result<Parsed, StepError> {
     let xml = std::str::from_utf8(body).map_err(|_| invalid_sitemap("the sitemap is not UTF-8"))?;
     let xml = xml.trim_start_matches('\u{feff}');
     let mut r = Reader::from_str(xml);
     let mut kind: Option<SitemapKind> = None;
-    let (mut in_entry, mut in_loc) = (false, false);
-    let mut buf = String::new();
+    // The current entry's texts; `field` is the one being read.
+    let mut in_entry = false;
+    let mut field: Option<Field> = None;
+    let (mut loc, mut lastmod) = (String::new(), String::new());
     let (mut locs, mut stopped) = (0usize, false);
     loop {
         let ev = r
@@ -497,35 +565,39 @@ pub fn parse_sitemap(
                         "not a sitemap: the root element is neither urlset nor sitemapindex",
                     ));
                 }
-                "url" | "sitemap" => in_entry = true,
-                "loc" if in_entry => {
-                    in_loc = true;
-                    buf.clear();
+                "url" | "sitemap" => {
+                    in_entry = true;
+                    loc.clear();
+                    lastmod.clear();
                 }
+                "loc" if in_entry && loc.is_empty() => field = Some(Field::Loc),
+                "lastmod" if in_entry && lastmod.is_empty() => field = Some(Field::Lastmod),
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
-                "loc" if in_loc => {
-                    in_loc = false;
-                    let t = buf.trim();
-                    if let (Some(k), false) = (kind, t.is_empty()) {
+                "loc" | "lastmod" => field = None,
+                "url" | "sitemap" if in_entry => {
+                    in_entry = false;
+                    let (l, m) = (loc.trim(), lastmod.trim());
+                    if let (Some(k), false) = (kind, l.is_empty()) {
                         if locs >= max_locs {
                             stopped = true;
                             break;
                         }
                         locs += 1;
-                        if !on_loc(k, t) {
+                        if !on_loc(k, l, (!m.is_empty()).then_some(m)) {
                             stopped = true;
                             break;
                         }
                     }
                 }
-                "url" | "sitemap" => in_entry = false,
                 _ => {}
             },
-            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if in_loc => {
-                crate::sources::xlsx::push_text(&mut buf, &ev);
-            }
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => match field {
+                Some(Field::Loc) => crate::sources::xlsx::push_text(&mut loc, &ev),
+                Some(Field::Lastmod) => crate::sources::xlsx::push_text(&mut lastmod, &ev),
+                None => {}
+            },
             Event::Eof => break,
             _ => {}
         }
@@ -552,8 +624,8 @@ fn wanted(url: &str, cfg: &SitemapConfig) -> bool {
 /// `pending` / `maps_seen` at most [`SITEMAP_MAX_CHILD_SITEMAPS`] (+ the root) sitemap URLs.
 #[derive(Debug, Default)]
 struct Walk {
-    /// Accepted page URLs, in sitemap order.
-    urls: Vec<String>,
+    /// Accepted page URLs, in sitemap order, with their `<lastmod>`.
+    urls: Vec<(String, Option<String>)>,
     seen: HashSet<String>,
     /// Sitemaps to fetch, with their nesting level (the root is 0).
     pending: VecDeque<(url::Url, u32)>,
@@ -573,7 +645,14 @@ struct Walk {
 
 impl Walk {
     /// Takes one `<loc>` of a document at `level`; answers whether to read on.
-    fn take(&mut self, kind: SitemapKind, loc: &str, level: u32, cfg: &SitemapConfig) -> bool {
+    fn take(
+        &mut self,
+        kind: SitemapKind,
+        loc: &str,
+        lastmod: Option<&str>,
+        level: u32,
+        cfg: &SitemapConfig,
+    ) -> bool {
         match kind {
             SitemapKind::Index => {
                 if level >= SITEMAP_MAX_LEVELS || self.queued >= SITEMAP_MAX_CHILD_SITEMAPS {
@@ -595,7 +674,7 @@ impl Walk {
                 if let Ok(u) = netguard::check_url(loc) {
                     let s = normalize(&u).to_string();
                     if wanted(&s, cfg) && self.seen.insert(s.clone()) {
-                        self.urls.push(s);
+                        self.urls.push((s, lastmod.map(str::to_string)));
                     }
                 }
                 self.urls.len() < cfg.max_urls
@@ -605,8 +684,18 @@ impl Walk {
 }
 
 /// Fetches one sitemap document with the guarded fetcher.
-async fn fetch_sitemap(ctx: &Ctx, url: &url::Url) -> Result<bytes::Bytes, StepError> {
-    let fetched = fetch::fetch(url, &Auth::None, &ctx.source_fetch)
+async fn fetch_sitemap(
+    ctx: &Ctx,
+    parent: &Job,
+    cfg: &SitemapConfig,
+    url: &url::Url,
+) -> Result<bytes::Bytes, StepError> {
+    let (auth, u) = (cfg.auth.as_deref(), url.as_str());
+    let auth = match site_auth::header_for(ctx, parent.tenant, parent.id, auth, u).await? {
+        Some((name, value)) => Auth::Header(name, value),
+        None => Auth::None,
+    };
+    let fetched = fetch::fetch(url, &auth, &ctx.source_fetch)
         .await
         .map_err(|e| e.step_error())?;
     Ok(fetched.body)
@@ -624,8 +713,8 @@ async fn read_sitemap(
     tokio::task::spawn_blocking(move || {
         let mut walk = walk;
         let parsed = inflate(&body).and_then(|xml| {
-            parse_sitemap(&xml, SITEMAP_MAX_ENTRIES, |kind, loc| {
-                walk.take(kind, loc, level, &cfg)
+            parse_sitemap(&xml, SITEMAP_MAX_ENTRIES, |kind, loc, lastmod| {
+                walk.take(kind, loc, lastmod, level, &cfg)
             })
         });
         (walk, parsed)
@@ -651,7 +740,7 @@ async fn sitemap(ctx: &Ctx, step: &ClaimedStep, parent: &Job, cfg: &SitemapConfi
         walk.fetched += 1;
         // The root sitemap decides the job; a nested one that is gone or broken is skipped
         // (URLs read before a parse error are kept), unless the failure is worth retrying.
-        let parsed = match fetch_sitemap(ctx, &map).await {
+        let parsed = match fetch_sitemap(ctx, parent, cfg, &map).await {
             Ok(body) => {
                 let (w, parsed) = read_sitemap(walk, body, level, cfg).await?;
                 walk = w;
@@ -683,17 +772,31 @@ async fn sitemap(ctx: &Ctx, step: &ClaimedStep, parent: &Job, cfg: &SitemapConfi
     let children: Vec<NewChild> = walk
         .urls
         .iter()
-        .map(|u| NewChild {
-            id: child_id(parent.id, u),
-            source: json!({ "kind": "url", "url": u, "parent_job_id": parent.id }),
+        .map(|(u, lastmod)| {
+            let mut source = json!({ "kind": "url", "url": u, "parent_job_id": parent.id });
+            if let Some(m) = lastmod {
+                source["lastmod"] = json!(m);
+            }
+            if let Some(auth) = &cfg.auth {
+                source["auth"] = json!(auth);
+            }
+            NewChild {
+                id: child_id(parent.id, u),
+                source,
+            }
         })
         .collect();
     let created = jobs::add_children(&ctx.pool, step, parent, &children, None)
         .await
         .map_err(internal)?;
+    let complete = walk.skipped == 0 && walk.truncated == 0 && walk.pending.is_empty();
+    let found: Vec<String> = walk.urls.iter().map(|(u, _)| u.clone()).collect();
+    let kept = finish_walk(ctx, parent, &found, complete).await?;
     Ok((
         done(json!({
             "kind": "sitemap",
+            "complete": complete,
+            "kept_documents": kept,
             "urls": walk.urls.len(),
             "children_created": created,
             "sitemaps_fetched": walk.fetched,
@@ -756,7 +859,7 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(
-            crawl_links(&raw, &allowed),
+            crawl_links(&raw, &allowed, false),
             ["https://example.com/a", "https://docs.example.com/b"]
         );
     }
@@ -772,7 +875,7 @@ mod tests {
     /// Every `<loc>` of `body` (at most `max`), with the parse summary.
     fn collect(body: &[u8], max: usize) -> Result<(Vec<String>, Parsed), StepError> {
         let mut locs = Vec::new();
-        let parsed = parse_sitemap(body, max, |_, l| {
+        let parsed = parse_sitemap(body, max, |_, l, _| {
             locs.push(l.to_string());
             true
         })?;
@@ -792,6 +895,7 @@ mod tests {
             max_urls,
             include: vec![],
             exclude: vec![],
+            auth: None,
         }
     }
 
@@ -832,6 +936,27 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_is_its_first_loc_with_its_lastmod() {
+        let doc = br#"<urlset xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+<url><lastmod>2026-12-01</lastmod><loc>https://example.com/a</loc>
+  <image:image><image:loc>https://example.com/a.png</image:loc></image:image></url>
+<url><loc>https://example.com/b</loc></url></urlset>"#;
+        let mut got = Vec::new();
+        parse_sitemap(doc, 10, |_, l, m| {
+            got.push((l.to_string(), m.map(str::to_string)));
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            got,
+            [
+                ("https://example.com/a".into(), Some("2026-12-01".into())),
+                ("https://example.com/b".into(), None),
+            ]
+        );
+    }
+
+    #[test]
     fn parsing_stops_at_the_per_document_cap_and_when_told() {
         let doc = urlset(10);
         let (locs, parsed) = collect(doc.as_bytes(), 3).unwrap();
@@ -842,7 +967,7 @@ mod tests {
         assert_eq!((locs.len(), parsed.locs, parsed.stopped), (10, 10, false));
         // The callback stops the read.
         let mut seen = 0;
-        let parsed = parse_sitemap(doc.as_bytes(), SITEMAP_MAX_ENTRIES, |_, _| {
+        let parsed = parse_sitemap(doc.as_bytes(), SITEMAP_MAX_ENTRIES, |_, _, _| {
             seen += 1;
             seen < 4
         })
@@ -856,8 +981,8 @@ mod tests {
         let cfg = sitemap_cfg(5);
         let mut walk = Walk::default();
         let doc = urlset(2000);
-        let parsed = parse_sitemap(doc.as_bytes(), SITEMAP_MAX_ENTRIES, |k, l| {
-            walk.take(k, l, 0, &cfg)
+        let parsed = parse_sitemap(doc.as_bytes(), SITEMAP_MAX_ENTRIES, |k, l, m| {
+            walk.take(k, l, m, 0, &cfg)
         })
         .unwrap();
         assert_eq!((parsed.locs, parsed.stopped), (5, true));
@@ -872,8 +997,8 @@ mod tests {
             .map(|i| format!("<sitemap><loc>https://example.com/s/{i}.xml</loc></sitemap>"))
             .collect();
         let index = format!("<sitemapindex>{maps}</sitemapindex>");
-        parse_sitemap(index.as_bytes(), SITEMAP_MAX_ENTRIES, |k, l| {
-            walk.take(k, l, 0, &cfg)
+        parse_sitemap(index.as_bytes(), SITEMAP_MAX_ENTRIES, |k, l, m| {
+            walk.take(k, l, m, 0, &cfg)
         })
         .unwrap();
         assert_eq!(walk.pending.len(), SITEMAP_MAX_CHILD_SITEMAPS);
@@ -881,15 +1006,15 @@ mod tests {
         assert_eq!(walk.queued, SITEMAP_MAX_CHILD_SITEMAPS);
         assert_eq!(walk.skipped, SITEMAP_MAX_CHILD_SITEMAPS * 2);
         // A second index adds nothing: the cap is per walk, not per document.
-        parse_sitemap(index.as_bytes(), SITEMAP_MAX_ENTRIES, |k, l| {
-            walk.take(k, l, 1, &cfg)
+        parse_sitemap(index.as_bytes(), SITEMAP_MAX_ENTRIES, |k, l, m| {
+            walk.take(k, l, m, 1, &cfg)
         })
         .unwrap();
         assert_eq!(walk.pending.len(), SITEMAP_MAX_CHILD_SITEMAPS);
         // An index at the deepest level queues nothing.
         let mut deep = Walk::default();
-        parse_sitemap(index.as_bytes(), SITEMAP_MAX_ENTRIES, |k, l| {
-            deep.take(k, l, SITEMAP_MAX_LEVELS, &cfg)
+        parse_sitemap(index.as_bytes(), SITEMAP_MAX_ENTRIES, |k, l, m| {
+            deep.take(k, l, m, SITEMAP_MAX_LEVELS, &cfg)
         })
         .unwrap();
         assert!(deep.pending.is_empty());

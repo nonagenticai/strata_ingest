@@ -656,6 +656,26 @@ impl Providers {
         })
     }
 
+    /// Seals the credential of source run `job`; 503 `provider_key_unconfigured` without a key.
+    pub fn seal_source(
+        &self,
+        tenant: Uuid,
+        job: Uuid,
+        secret: &Secret,
+    ) -> Result<super::crypto::Sealed> {
+        self.cipher()?.seal_source(tenant, job, secret)
+    }
+
+    /// The credential sealed by [`Self::seal_source`].
+    pub fn open_source(
+        &self,
+        tenant: Uuid,
+        job: Uuid,
+        sealed: &super::crypto::Sealed,
+    ) -> Result<Secret> {
+        self.cipher()?.open_source(tenant, job, sealed)
+    }
+
     fn default_of<T: Kind>(&self) -> Option<Arc<Resolved<T>>> {
         self.defaults[T::CAP.slot()].as_ref().and_then(T::of)
     }

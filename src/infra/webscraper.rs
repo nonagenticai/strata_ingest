@@ -10,7 +10,7 @@ use std::fmt;
 use std::time::Duration;
 
 use futures::StreamExt;
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -57,6 +57,9 @@ pub struct ScrapeOpts {
     pub download_images: bool,
     /// `link_query` + `sort_links_by_score: true`: links ranked by relevance to this topic.
     pub link_query: Option<String>,
+    /// The header of a signed-in request (`Authorization` or `Cookie`). The scraper's client
+    /// drops both when a redirect leaves the host.
+    pub header: Option<(HeaderName, Secret)>,
 }
 
 pub struct WebscraperClient {
@@ -143,6 +146,9 @@ impl WebscraperClient {
         if let Some(q) = &opts.link_query {
             req["link_query"] = json!(q);
             req["sort_links_by_score"] = json!(true);
+        }
+        if let Some((name, value)) = &opts.header {
+            req["headers"] = json!({ name.as_str(): value.expose() });
         }
         let body = if opts.download_images {
             let mut with = req.clone();
@@ -231,14 +237,13 @@ impl WebscraperClient {
         let r: ScrapeResponse = serde_json::from_str(body)
             .map_err(|e| retryable(format!("webscraper response is not a ScrapeResponse: {e}")))?;
         if r.status.as_deref() == Some("failed") {
+            let error = r.error.as_deref().unwrap_or("no error given");
+            let (class, code) = failed_page(error);
             return Err(step_err(
-                ErrorClass::InvalidRequest,
-                "fetch_failed",
+                class,
+                code,
                 SERVICE,
-                format!(
-                    "scrape failed: {}",
-                    snippet(r.error.as_deref().unwrap_or("no error given"))
-                ),
+                format!("scrape failed: {}", snippet(error)),
             ));
         }
         let markdown = r.markdown_content.unwrap_or_default();
@@ -278,6 +283,29 @@ impl WebscraperClient {
                 })
                 .collect(),
         })
+    }
+}
+
+/// The page is gone at the origin (404, 410).
+pub const PAGE_GONE: &str = "page_gone";
+/// The site itself is failing (429, 5xx, a timeout); the page may be fine later.
+pub const SITE_UNAVAILABLE: &str = "site_unavailable";
+
+/// The site refuses this reader (401, 403, or a login page instead of the page).
+pub const SOURCE_AUTH: &str = "source_auth";
+
+/// What a failed scrape (`HTTP {status}: …`, `Timeout: …`) says about the page.
+fn failed_page(error: &str) -> (ErrorClass, &'static str) {
+    let status = error
+        .strip_prefix("HTTP ")
+        .and_then(|e| e.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|s| s.parse::<u16>().ok());
+    match status {
+        Some(404 | 410) => (ErrorClass::InvalidRequest, PAGE_GONE),
+        Some(401 | 403) => (ErrorClass::InvalidRequest, SOURCE_AUTH),
+        Some(429 | 500..=599) => (ErrorClass::Retryable, SITE_UNAVAILABLE),
+        None if error.starts_with("Timeout:") => (ErrorClass::Retryable, SITE_UNAVAILABLE),
+        _ => (ErrorClass::InvalidRequest, "fetch_failed"),
     }
 }
 
