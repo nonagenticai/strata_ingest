@@ -4,8 +4,8 @@
 
 use std::time::Duration;
 
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection, PgPool};
 
 use crate::error::Result;
 
@@ -37,10 +37,16 @@ pub fn connect_lazy(url: &str) -> Result<PgPool> {
         .connect_lazy(url)?)
 }
 
-/// Applies the embedded migrations. sqlx serialises concurrent migrators with an advisory lock.
+/// Applies the embedded migrations. sqlx serialises concurrent migrators with an advisory lock,
+/// which a failed run leaves on its connection: back in the pool, that connection would keep every
+/// other replica from migrating. So it gets one of its own, closed afterwards.
 pub async fn migrate(pool: &PgPool) -> Result<()> {
-    sqlx::migrate!("./migrations").run(pool).await?;
-    Ok(())
+    let mut conn = pool.acquire().await?.detach();
+    let migrated = sqlx::migrate!("./migrations")
+        .run_direct(None, &mut conn, false)
+        .await;
+    let _ = conn.close().await;
+    Ok(migrated?)
 }
 
 /// Open a pool and apply the embedded migrations. If the DB is unreachable this returns

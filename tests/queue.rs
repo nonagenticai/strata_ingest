@@ -1217,6 +1217,10 @@ async fn migration_0013_gives_up_on_a_locked_table_and_is_tried_again() {
         .await
         .unwrap()
         .expect("applied once the lock is gone");
+    // The failed attempts leave no lock that keeps another replica waiting.
+    let replica = strata_ingest::db::connect(&db.url);
+    let replica = tokio::time::timeout(Duration::from_secs(20), replica).await;
+    replica.expect("no lock is left").expect("connects");
 }
 
 /// An image that does not know migration 0013 refuses to start on a database that has it.
