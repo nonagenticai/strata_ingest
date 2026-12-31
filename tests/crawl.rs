@@ -26,9 +26,9 @@ use strata_ingest::api::source_events::hmac_sha256;
 use strata_ingest::config::{Config, Mode, ProvidersFile, Region, Secret};
 use strata_ingest::db::source_items::{self, Scope};
 use strata_ingest::db::{jobs, source_credentials, steps};
-use strata_ingest::limits::{Limits, SITEMAP_MAX_CHILD_SITEMAPS};
+use strata_ingest::limits::{EVENT_MAX_OPEN, Limits, SITEMAP_MAX_CHILD_SITEMAPS};
 use strata_ingest::netguard::Resolution;
-use strata_ingest::pipeline::{Ctx, discover};
+use strata_ingest::pipeline::{Ctx, discover, run_step};
 use strata_ingest::sources::fetch::FetchOpts;
 use strata_ingest::testutil::spawn;
 use strata_ingest::worker::{WorkerOpts, default_runner, run_workers_with};
@@ -2992,6 +2992,45 @@ async fn an_event_during_a_crawl_has_the_last_word() {
     assert_eq!(e.unnamed(crawl).await, Vec::<String>::new());
 }
 
+/// The first event reads a page and is overtaken by the second before it delivers it.
+#[tokio::test]
+async fn of_two_events_the_later_read_counts_whichever_ends_last() {
+    let e = env(star(&["/a"]), 3).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    let pool = &e.db.pool;
+    e.rewrite("/a", "The second text.");
+    let first = changed("e-1", &["/a"]);
+    let (_, v) = e.event(&key, &first).await;
+    let job: Uuid = serde_json::from_value(v["job_id"].clone()).unwrap();
+    for kind in [steps::StepKind::Discover, steps::StepKind::Acquire] {
+        let step = steps::claim_next(pool, 10).await.unwrap().expect("a step");
+        assert_eq!(step.kind, kind);
+        let (out, next) = run_step(&e.ctx, &step).await.expect("runs");
+        steps::complete_and_enqueue(pool, &step, out, &next)
+            .await
+            .unwrap();
+    }
+    e.sql("UPDATE ingest_steps SET run_after = now() + interval '1 hour' WHERE status = 'pending'")
+        .await;
+
+    e.rewrite("/a", "The third text.");
+    e.handled(&key, &changed("e-2", &["/a"])).await;
+    let (_, v) = e.event(&key, &first).await;
+    assert_eq!(state(&v, "/a"), "running", "{v}");
+    let deliveries = e.received.lock().unwrap().len();
+
+    e.sql("UPDATE ingest_steps SET run_after = now() WHERE status = 'pending'")
+        .await;
+    e.run_to_end(job).await;
+    let (_, v) = e.event(&key, &first).await;
+    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(e.received.lock().unwrap().len(), deliveries);
+    assert!(e.held_text(&page("/a")).as_str().unwrap().contains("third"));
+    // It names the document all the same.
+    assert_eq!(e.delivered(job).await[&page("/a")].1.len(), 1);
+}
+
 #[tokio::test]
 async fn many_removals_are_held_also_when_they_come_in_small_events() {
     let e = env(star(&["/1", "/2", "/3", "/4", "/5", "/6", "/7"]), 1).await;
@@ -3107,6 +3146,34 @@ async fn an_event_is_limited_in_size_and_shape() {
         .await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
     assert_eq!(v["error"]["code"], "payload_too_large", "{v}");
+}
+
+#[tokio::test]
+async fn a_source_has_a_limited_number_of_open_events() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    let event = |n: i64| changed(&format!("e-{n}"), &["/a"]);
+    for n in 0..EVENT_MAX_OPEN {
+        let (s, v) = e.event(&key, &event(n)).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{n}: {v}");
+    }
+    let jobs = e.job_count().await;
+    let one_more = event(EVENT_MAX_OPEN);
+    let (s, v) = e.event(&key, &one_more).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], "busy", "{v}");
+    assert_eq!(e.job_count().await, jobs);
+    // One that was accepted still answers.
+    assert_eq!(e.event(&key, &event(0)).await.0, StatusCode::OK);
+    // The refused one was not recorded: it is new once another has ended.
+    e.sql(
+        "UPDATE ingest_jobs SET status = 'completed'
+         WHERE id = (SELECT job_id FROM source_events WHERE event_id = 'e-0')",
+    )
+    .await;
+    let (s, v) = e.event(&key, &one_more).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
 }
 
 #[tokio::test]
