@@ -104,6 +104,9 @@ Every route below is tenant-scoped: another tenant's job is `404 not_found`.
 removals and events for that id go on as before. A strata that takes documents at a leaf only refuses them at a router:
 the job, or the page's job of a crawl or sitemap, fails with `error.code` `invalid_target`, nothing is recorded as
 delivered, and a removal fails the run with `removal_refused`.
+Use the new id after a rebuild replaced the store's tree: strata still takes documents at the old one, but answers
+removals there with a `409` that names the new store. The run then fails with `removal_refused` and that text, and the
+pages stay known.
 
 `source_id` (optional, every job kind, 1..=200 chars) is kept in the job's `meta.source_id` and sent to strata as each
 document's `source_id`. `source_run` (optional, every job kind, 1..=200 chars, no control characters, only together
