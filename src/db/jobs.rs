@@ -11,7 +11,7 @@ use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::db::source_credentials::{self, Stored};
-use crate::db::source_items::Scope;
+use crate::db::source_items::{Run, Scope};
 use crate::db::steps::{self, ClaimedStep, StepKind};
 use crate::error::{IngestError, Result};
 use crate::limits::{EVENT_REPLAY_DAYS, MAX_CHILD_IDS};
@@ -321,9 +321,9 @@ pub async fn walks(pool: &PgPool, s: Scope<'_>) -> Result<Vec<Value>> {
 /// The run the source's documents belong to now: that of its newest job that has one and did not
 /// fail. The caller never took over the result of a failed or cancelled run. One that has not ended
 /// counts: when it completes, the caller may delete the documents of all earlier runs.
-pub async fn latest_run(pool: &PgPool, s: Scope<'_>) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT meta->>'source_run' FROM ingest_jobs
+pub async fn latest_run(pool: &PgPool, s: Scope<'_>) -> Result<Option<Run>> {
+    Ok(sqlx::query_as(
+        "SELECT meta->>'source_run' AS name, created_at AS at FROM ingest_jobs
          WHERE tenant = $1 AND store_id = $2 AND meta->>'source_id' = $3
            AND meta ? 'source_run' AND parent_job_id IS NULL
            AND status IN ('queued','running','completed')
@@ -334,6 +334,24 @@ pub async fn latest_run(pool: &PgPool, s: Scope<'_>) -> Result<Option<String>> {
     .bind(s.source_id)
     .fetch_optional(pool)
     .await?)
+}
+
+/// The run that `job` belongs to, itself or as a page of a crawl or sitemap.
+pub async fn run_of(pool: &PgPool, job: &Job) -> Result<Option<Run>> {
+    let Some(name) = job.meta.get("source_run").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let at = sqlx::query_scalar(
+        "SELECT coalesce(p.created_at, j.created_at)
+         FROM ingest_jobs j LEFT JOIN ingest_jobs p ON p.id = j.parent_job_id WHERE j.id = $1",
+    )
+    .bind(job.id)
+    .fetch_one(pool)
+    .await?;
+    Ok(Some(Run {
+        name: name.to_string(),
+        at,
+    }))
 }
 
 /// Whether crawl or sitemap job `run` is not its source's last word: a newer crawl or sitemap
@@ -358,7 +376,7 @@ pub async fn newer_run<'e>(db: impl sqlx::PgExecutor<'e>, run: &Job) -> Result<b
     .await?)
 }
 
-/// Has the completed crawl or sitemap job `run` remove `item_keys`, in a Retract step of its own.
+/// Has the completed crawl or sitemap job `run` remove `item_keys`, in a RemoveApproved step.
 /// `Conflict` when it is not `completed` (any more), `NewerRun` when it is not the newest.
 pub async fn approve_removals(
     pool: &PgPool,
@@ -377,7 +395,7 @@ pub async fn approve_removals(
     }
     let input = serde_json::json!({ (crate::pipeline::retract::APPROVED_INPUT): item_keys });
     let key = crate::pipeline::retract::approval_key();
-    steps::enqueue(&mut tx, run.id, StepKind::Retract, &key, input).await?;
+    steps::enqueue(&mut tx, run.id, StepKind::RemoveApproved, &key, input).await?;
     sqlx::query("UPDATE ingest_jobs SET status = 'running', updated_at = now() WHERE id = $1")
         .bind(run.id)
         .execute(&mut *tx)

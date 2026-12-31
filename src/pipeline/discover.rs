@@ -146,9 +146,21 @@ impl Discovery {
         digest[..16].iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Whether this walk may find page `u`: inside its hosts and filters. How deep the page is and
+    /// Whether this walk may find page `u`: inside its hosts and filters, and at its own scheme and
+    /// port, so that no credential for an https site is sent in clear text. How deep the page is and
     /// how many pages there are does not matter here.
     pub fn covers(&self, u: &url::Url) -> bool {
+        let (Discovery::Crawl(CrawlConfig { url: from, .. })
+        | Discovery::Sitemap(SitemapConfig { url: from, .. })) = self;
+        let Ok(from) = url::Url::parse(from) else {
+            return false;
+        };
+        let at = |u: &url::Url| (u.scheme() == "https", u.port_or_known_default());
+        // A site that was entered at http may well live at https.
+        let upgraded = at(&from) == (false, Some(80)) && at(u) == (true, Some(443));
+        if at(&from) != at(u) && !upgraded {
+            return false;
+        }
         match self {
             Discovery::Crawl(c) => {
                 host_allowed(u, &c.allowed_domains)
@@ -156,10 +168,7 @@ impl Discovery {
                     && !(c.auth.is_some() && site_auth::is_logout(u))
             }
             // A sitemap may list any host; an event may not.
-            Discovery::Sitemap(c) => {
-                let host = url::Url::parse(&c.url).ok();
-                host.is_some_and(|m| m.host() == u.host()) && wanted(u.as_str(), c)
-            }
+            Discovery::Sitemap(c) => from.host() == u.host() && wanted(u.as_str(), c),
         }
     }
 
@@ -1093,6 +1102,9 @@ mod tests {
             (&[], old, "https://a.example/old/docs/x", false),
             (docs, old, "https://a.example/old/docs/x", false),
             (docs, &[], "https://b.example/docs/x", false),
+            // The same host, not the same site; in clear text a credential would be readable.
+            (&[], &[], "http://a.example/x", false),
+            (&[], &[], "https://a.example:8443/x", false),
         ] {
             assert_eq!(
                 covers(include, exclude, u),

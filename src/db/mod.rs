@@ -29,10 +29,18 @@ pub const STARTUP_DB_DEADLINE: Duration = Duration::from_secs(120);
 pub const STARTUP_RETRY_MIN: Duration = Duration::from_secs(1);
 pub const STARTUP_RETRY_MAX: Duration = Duration::from_secs(10);
 
-/// A pool that connects on first use (no I/O here). Each acquire gives up after 5 s.
-pub fn connect_lazy(url: &str) -> Result<PgPool> {
+/// Connections for `workers` workers. A delivery or a removal keeps one while it waits for strata and
+/// needs a second one to finish: with too few, workers that hold the first would wait for each other.
+/// The rest is for the API and the lease heartbeats.
+fn pool_size(workers: usize) -> u32 {
+    u32::try_from(workers.saturating_mul(2).saturating_add(8)).unwrap_or(u32::MAX)
+}
+
+/// A pool for `workers` workers that connects on first use (no I/O here). Each acquire gives up
+/// after 5 s.
+pub fn connect_lazy(url: &str, workers: usize) -> Result<PgPool> {
     Ok(PgPoolOptions::new()
-        .max_connections(16)
+        .max_connections(pool_size(workers))
         .acquire_timeout(Duration::from_secs(5))
         .connect_lazy(url)?)
 }
@@ -52,7 +60,7 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
 /// Open a pool and apply the embedded migrations. If the DB is unreachable this returns
 /// `IngestError::Db` (no retry: `migrate` and tests).
 pub async fn connect(url: &str) -> Result<PgPool> {
-    let pool = connect_lazy(url)?;
+    let pool = connect_lazy(url, 1)?;
     migrate(&pool).await?;
     Ok(pool)
 }
@@ -92,6 +100,20 @@ pub async fn migrate_with_retry(pool: &PgPool, deadline: Duration) -> Result<()>
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(STARTUP_RETRY_MAX);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_worker_can_hold_a_page_and_still_finish() {
+        for workers in [1, 4, 16, 64] {
+            let pool = connect_lazy("postgres://x:y@127.0.0.1:1/none", workers).unwrap();
+            let max = pool.options().get_max_connections() as usize;
+            assert!(max > 2 * workers, "{workers} workers, {max} connections");
         }
     }
 }

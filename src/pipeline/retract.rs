@@ -18,7 +18,7 @@
 //! - Each page is checked again, under a lock that its delivery respects, right before its removal:
 //!   one that another run delivered or found meanwhile stays.
 //! - A caller can approve the removal of pages that the source's newest run held or kept
-//!   (`api::removals`): a further step of that run removes those of them that are still held or kept.
+//!   (`api::removals`): a RemoveApproved step of that run removes those of them that are still held or kept.
 //! - The parent has the documents of all known pages its children did not deliver in its
 //!   `document_ids`, so a caller that deletes what a run did not name deletes none of them.
 
@@ -84,9 +84,6 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         .map_err(internal)?;
     if parent.source["kind"] == events::KIND {
         return events::retract(ctx, step, &parent).await;
-    }
-    if let Some(approved) = step.input.get(APPROVED_INPUT) {
-        return remove_approved(ctx, step, &parent, approved).await;
     }
     let end = WalkEnd::deserialize(&step.input).map_err(|e| {
         err(
@@ -227,17 +224,16 @@ pub async fn outstanding(pool: &PgPool, parent: &Job) -> crate::Result<Vec<Outst
     source_items::outstanding(pool, scope, parent, &end.walk, &held).await
 }
 
-/// Removes the pages a caller approved, as far as they are still held or kept.
-async fn remove_approved(
-    ctx: &Ctx,
-    step: &ClaimedStep,
-    parent: &Job,
-    approved: &Value,
-) -> StepResult {
+/// The RemoveApproved step: removes the pages a caller approved, as far as they are still held or
+/// kept.
+pub async fn remove_approved(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
+    let parent = &jobs::job(&ctx.pool, step.tenant, step.job_id)
+        .await
+        .map_err(internal)?;
     let Some(scope) = Scope::of(parent) else {
         return Ok((StepOutput::default(), vec![]));
     };
-    let approved = Vec::<String>::deserialize(approved).map_err(|e| {
+    let approved = Vec::<String>::deserialize(&step.input[APPROVED_INPUT]).map_err(|e| {
         err(
             ErrorClass::InvalidRequest,
             "invalid_step_input",
@@ -256,7 +252,7 @@ async fn remove_approved(
     let mut next = vec![];
     if r.unfinished {
         output["unfinished"] = json!(true);
-        next.push((StepKind::Retract, approval_key(), step.input.clone()));
+        next.push((StepKind::RemoveApproved, approval_key(), step.input.clone()));
     }
     Ok((
         StepOutput {

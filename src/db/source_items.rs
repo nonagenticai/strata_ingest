@@ -59,6 +59,27 @@ pub struct Item {
     pub job_id: Option<Uuid>,
     pub fetched_at: DateTime<Utc>,
     pub signed_in: Option<bool>,
+    /// The run its document carries.
+    pub source_run: Option<String>,
+}
+
+/// A sync run of a source: the caller's name for it, and when its first job was created.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Run {
+    pub name: String,
+    pub at: DateTime<Utc>,
+}
+
+/// What [`record`] stores next to the page itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Delivery<'a> {
+    pub title: Option<&'a str>,
+    pub options: &'a Value,
+    pub document: Uuid,
+    /// What [`touch`] answered before the delivery.
+    pub known: bool,
+    /// The run given to the document; `None` leaves the one it has.
+    pub run: Option<&'a Run>,
 }
 
 /// A page being delivered: a url job's `meta.item`, stored by [`record`] once strata has it.
@@ -123,7 +144,7 @@ fn settled_at(lastmod: &str) -> Option<DateTime<Utc>> {
 pub async fn by_key(pool: &PgPool, s: Scope<'_>, item_key: &str) -> Result<Option<Item>> {
     Ok(sqlx::query_as(
         "SELECT item_key, fingerprint, url, options, lastmod, title, job_id, fetched_at,
-                signed_in
+                signed_in, source_run
          FROM source_items
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4",
     )
@@ -139,7 +160,7 @@ pub async fn by_key(pool: &PgPool, s: Scope<'_>, item_key: &str) -> Result<Optio
 pub async fn by_url(pool: &PgPool, s: Scope<'_>, url: &str) -> Result<Option<Item>> {
     Ok(sqlx::query_as(
         "SELECT item_key, fingerprint, url, options, lastmod, title, job_id, fetched_at,
-                signed_in
+                signed_in, source_run
          FROM source_items
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND url = $4
          ORDER BY fetched_at DESC LIMIT 1",
@@ -170,19 +191,11 @@ pub async fn touch(pool: &PgPool, s: Scope<'_>, item_key: &str) -> Result<bool> 
 }
 
 /// Stores page `p` as delivered to `document`. A delivery of older content that finishes late
-/// does not overwrite a newer one. `known`: what [`touch`] answered before the delivery. `false`,
+/// does not overwrite a newer one. `false`,
 /// and nothing stored, when a known page was removed since: its document may be gone with it.
-pub async fn record(
-    pool: &PgPool,
-    s: Scope<'_>,
-    p: &Pending,
-    title: Option<&str>,
-    options: &Value,
-    document: Uuid,
-    known: bool,
-) -> Result<bool> {
+pub async fn record(pool: &PgPool, s: Scope<'_>, p: &Pending, d: Delivery<'_>) -> Result<bool> {
     let mut tx = pool.begin().await?;
-    if known {
+    if d.known {
         let there: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM source_items
              WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4 FOR UPDATE",
@@ -200,34 +213,110 @@ pub async fn record(
     sqlx::query(
         "INSERT INTO source_items
            (tenant, store_id, source_id, item_key, document_id, url, fingerprint, options,
-            lastmod, title, job_id, fetched_at, signed_in, by_event)
+            lastmod, title, job_id, fetched_at, signed_in, by_event, source_run, run_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                 (SELECT id FROM ingest_jobs WHERE id = $11), $12, $13, $14)
+                 (SELECT id FROM ingest_jobs WHERE id = $11), $12, $13, $14, $15, $16)
          ON CONFLICT (tenant, store_id, source_id, item_key) DO UPDATE SET
            document_id = EXCLUDED.document_id, url = EXCLUDED.url,
            fingerprint = EXCLUDED.fingerprint, options = EXCLUDED.options,
            lastmod = EXCLUDED.lastmod, title = EXCLUDED.title, job_id = EXCLUDED.job_id,
-           fetched_at = EXCLUDED.fetched_at, signed_in = EXCLUDED.signed_in, seen_at = now()
+           fetched_at = EXCLUDED.fetched_at, signed_in = EXCLUDED.signed_in, seen_at = now(),
+           source_run = coalesce(EXCLUDED.source_run, source_items.source_run),
+           run_at = coalesce(EXCLUDED.run_at, source_items.run_at)
          WHERE source_items.fetched_at <= EXCLUDED.fetched_at",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
     .bind(&p.item_key)
-    .bind(document)
+    .bind(d.document)
     .bind(&p.url)
     .bind(&p.fingerprint)
-    .bind(options)
+    .bind(d.options)
     .bind(&p.lastmod)
-    .bind(title)
+    .bind(d.title)
     .bind(p.job_id)
     .bind(p.fetched_at)
     .bind(p.signed_in)
     .bind(p.by_event)
+    .bind(d.run.map(|r| &r.name))
+    .bind(d.run.map(|r| r.at))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// The run a page's document keeps although `run` delivers it: one that started later. The caller
+/// may delete the documents of all other runs when that one ends, and this page is one of its own.
+/// Not when that run failed or was cancelled: nobody takes over its result.
+pub async fn later_run(
+    pool: &PgPool,
+    s: Scope<'_>,
+    item_key: &str,
+    run: &Run,
+) -> Result<Option<Run>> {
+    Ok(sqlx::query_as(
+        "SELECT i.source_run AS name, i.run_at AS at FROM source_items i
+         WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3 AND i.item_key = $4
+           AND i.source_run <> $5 AND i.run_at > $6
+           AND coalesce((
+                 SELECT bool_or(j.status NOT IN ('failed','rejected','cancelling','cancelled'))
+                 FROM ingest_jobs j
+                 WHERE j.tenant = $1 AND j.store_id = $2 AND j.meta->>'source_id' = $3
+                   AND j.meta->>'source_run' = i.source_run AND j.parent_job_id IS NULL), true)",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(item_key)
+    .bind(&run.name)
+    .bind(run.at)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Notes that the page's `document` carries `run` now, its content being what it was. `false`: the
+/// page was removed meanwhile.
+pub async fn join_run(
+    pool: &PgPool,
+    s: Scope<'_>,
+    item_key: &str,
+    document: Uuid,
+    run: &Run,
+) -> Result<bool> {
+    let n = sqlx::query(
+        "UPDATE source_items SET document_id = $5, source_run = $6, run_at = $7, seen_at = now()
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(item_key)
+    .bind(document)
+    .bind(&run.name)
+    .bind(run.at)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n > 0)
+}
+
+/// Lets page `p` overwrite the newer version that is stored ([`record`]), because the text of that
+/// one is lost: the next sync then sees what strata really has.
+pub async fn give_way(pool: &PgPool, s: Scope<'_>, p: &Pending) -> Result<()> {
+    sqlx::query(
+        "UPDATE source_items SET fetched_at = least(fetched_at, $5)
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(&p.item_key)
+    .bind(p.fetched_at)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Orders the deliveries and event removals of one page: whoever holds this lock has the last word

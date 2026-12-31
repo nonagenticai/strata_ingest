@@ -185,12 +185,14 @@ pub async fn create_jobs(
 
 /// A job's target store must be one of the caller's tenant in strata (one lookup, no DB), leaf or
 /// router: strata turns a full leaf into a router under the same id and goes on taking its
-/// documents. A strata that does not refuses each delivery to a router, which fails that page's job
-/// with `invalid_target` (`infra::strata`). The job paths then call [`super::store_providers::record_lineage`] right before creating the job.
+/// documents. An older strata refuses every delivery to a router, so the job is refused here,
+/// before any work is paid for. The job paths then call [`super::store_providers::record_lineage`] right
+/// before creating the job.
 pub(super) async fn validate_store(ctx: &Ctx, tenant: Uuid, store: Uuid) -> Result<()> {
-    match ctx.strata.store_kind(tenant, store).await? {
+    match ctx.strata.store(tenant, store).await? {
         None => Err(IngestError::UnknownStore),
-        Some(_) => Ok(()),
+        Some(s) if s.takes_documents() => Ok(()),
+        Some(_) => Err(IngestError::InvalidTarget),
     }
 }
 

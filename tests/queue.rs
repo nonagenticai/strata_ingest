@@ -105,6 +105,7 @@ fn step_kinds_round_trip_with_stages() {
         (StepKind::Bundle, "bundle", 60),
         (StepKind::Deliver, "deliver", 70),
         (StepKind::Retract, "retract", 80),
+        (StepKind::RemoveApproved, "remove_approved", 80),
     ];
     for (kind, s, stage) in all {
         assert_eq!(kind.as_str(), s);
@@ -1181,7 +1182,7 @@ async fn migration_0013_gives_up_on_a_locked_table_and_is_tried_again() {
     let db = TestDb::start().await;
     sqlx::raw_sql(
         "DROP TABLE source_event_keys, source_events, source_removals, source_sitemaps;
-         ALTER TABLE source_items DROP COLUMN by_event;
+         ALTER TABLE source_items DROP COLUMN by_event, DROP COLUMN source_run, DROP COLUMN run_at;
          DELETE FROM _sqlx_migrations WHERE version = 13;",
     )
     .execute(&db.pool)

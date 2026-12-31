@@ -37,7 +37,7 @@ use super::{
 use crate::db::artifacts;
 use crate::db::assets::{self, AssetKind, NewAsset};
 use crate::db::jobs::{self, Job};
-use crate::db::source_items::{self, Item, Newer, Pending, Scope};
+use crate::db::source_items::{self, Delivery, Item, Newer, Pending, Run, Scope};
 use crate::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
 use crate::infra::docling::{DoclingOpts, PAGE_BREAK, PageStat};
@@ -161,6 +161,7 @@ pub async fn run_step(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         StepKind::Bundle => bundle(ctx, step).await,
         StepKind::Deliver => deliver(ctx, step).await,
         StepKind::Retract => super::retract::retract(ctx, step).await,
+        StepKind::RemoveApproved => super::retract::remove_approved(ctx, step).await,
     }
 }
 
@@ -2611,20 +2612,12 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     // A page of an event joins the source's current run, and never the one its options come from: a
     // caller that deletes the documents of all other runs must not delete it.
     let scope = Scope::of(&job);
-    let job_run = match scope.filter(|_| job.source["event"] == true) {
-        Some(scope) => jobs::latest_run(&ctx.pool, scope).await.map_err(internal)?,
-        None => job
-            .meta
-            .get("source_run")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    };
-    // A copy keeps its source document's run (`knowledge.source_run`), else the job's.
-    let source_run = knowledge
-        .as_ref()
-        .and_then(|k| k.get("source_run"))
-        .and_then(Value::as_str)
-        .or(job_run.as_deref());
+    let event = scope.filter(|_| job.source["event"] == true);
+    let mut run = match event {
+        Some(scope) => jobs::latest_run(&ctx.pool, scope).await,
+        None => jobs::run_of(&ctx.pool, &job).await,
+    }
+    .map_err(internal)?;
     // The page of a url job (`compare`), else a record's own key, else a copied document's.
     let page: Option<Pending> = job
         .meta
@@ -2635,13 +2628,6 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         .map(|p| p.item_key.as_str())
         .or(item_key.as_deref())
         .or_else(|| knowledge.as_ref()?.get("item_key")?.as_str());
-    let origin = Origin {
-        source_id: job.meta.get("source_id").and_then(Value::as_str),
-        source_run,
-        item_key,
-        metadata: metadata.as_ref(),
-        knowledge: knowledge.as_ref(),
-    };
     let sync = scope.zip(page.as_ref());
     // Held until the page is delivered and recorded, or the step ends in an error.
     let _last_word = match sync {
@@ -2652,6 +2638,25 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         ),
         None => None,
     };
+    if let (Some((scope, page)), None, Some(own)) = (sync, event, &run)
+        && let Some(later) = source_items::later_run(&ctx.pool, scope, &page.item_key, own)
+            .await
+            .map_err(internal)?
+    {
+        run = Some(later);
+    }
+    // A copy keeps its source document's run (`knowledge.source_run`), else the job's.
+    let copied_run = knowledge
+        .as_ref()
+        .and_then(|k| k.get("source_run"))
+        .and_then(Value::as_str);
+    let origin = Origin {
+        source_id: job.meta.get("source_id").and_then(Value::as_str),
+        source_run: copied_run.or(run.as_ref().map(|r| r.name.as_str())),
+        item_key,
+        metadata: metadata.as_ref(),
+        knowledge: knowledge.as_ref(),
+    };
     if let Some((scope, page)) = sync
         && let Some(newer) = source_items::superseded(&ctx.pool, scope, page)
             .await
@@ -2659,17 +2664,19 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     {
         let document = match newer {
             Newer::Delivered(id) => {
-                steps::append_document_id(&ctx.pool, step, id)
-                    .await
-                    .map_err(internal)?;
-                Some(id)
+                rejoin(ctx, &job, (scope, page), id, run.as_ref(), &source, &origin).await?
             }
             Newer::Removed => None,
         };
-        return Ok((
-            done(json!({ "superseded": true, "document_id": document, "source": source })),
-            vec![],
-        ));
+        if let Some(id) = document {
+            steps::append_document_id(&ctx.pool, step, id)
+                .await
+                .map_err(internal)?;
+        }
+        if document.is_some() || newer == Newer::Removed {
+            let out = json!({ "superseded": true, "document_id": document, "source": source });
+            return Ok((done(out), vec![]));
+        }
     }
     let known = match sync {
         Some((scope, page)) => source_items::touch(&ctx.pool, scope, &page.item_key)
@@ -2698,15 +2705,18 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     if let Some((scope, page)) = sync {
         let (title, options) = (title.as_deref(), &job.options);
         let id = d.document_id;
-        let stored = source_items::record(&ctx.pool, scope, page, title, options, id, known)
+        let delivery = Delivery {
+            title,
+            options,
+            document: id,
+            known,
+            run: run.as_ref().filter(|_| copied_run.is_none()),
+        };
+        let stored = source_items::record(&ctx.pool, scope, page, delivery)
             .await
             .map_err(internal)?;
         if !stored {
-            return Err(err(
-                ErrorClass::Retryable,
-                "page_removed",
-                format!("{} was removed during its delivery", page.item_key),
-            ));
+            return Err(removed_meanwhile(page));
         }
     }
     Ok((
@@ -2719,6 +2729,67 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         })),
         vec![],
     ))
+}
+
+fn removed_meanwhile(page: &Pending) -> StepError {
+    err(
+        ErrorClass::Retryable,
+        "page_removed",
+        format!("{} was removed during its delivery", page.item_key),
+    )
+}
+
+/// Another run delivered a later state of `page` as `document`. The page is of `run` all the same,
+/// whose caller may delete every document that does not carry it: the later text is delivered again
+/// with this run. Returns its document. `None` when that text is lost (its job was deleted): then
+/// this run's own state is to be delivered.
+async fn rejoin(
+    ctx: &Ctx,
+    job: &Job,
+    (scope, page): (Scope<'_>, &Pending),
+    document: Uuid,
+    run: Option<&Run>,
+    source: &str,
+    origin: &Origin<'_>,
+) -> Result<Option<Uuid>, StepError> {
+    let key = &page.item_key;
+    let item = source_items::by_key(&ctx.pool, scope, key)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| removed_meanwhile(page))?;
+    let Some(run) = run.filter(|r| item.source_run.as_ref() != Some(&r.name)) else {
+        return Ok(Some(document));
+    };
+    let text = match item.job_id {
+        Some(built_by) => artifacts::get(&ctx.pool, built_by, BUNDLE_ARTIFACT)
+            .await
+            .map_err(internal)?,
+        None => None,
+    };
+    let Some(text) = text else {
+        source_items::give_way(&ctx.pool, scope, page)
+            .await
+            .map_err(internal)?;
+        return Ok(None);
+    };
+    if !source_items::touch(&ctx.pool, scope, key)
+        .await
+        .map_err(internal)?
+    {
+        return Err(removed_meanwhile(page));
+    }
+    let title = item.title.as_deref();
+    let d = ctx
+        .strata
+        .deliver(job.tenant, job.store_id, &text, source, title, origin)
+        .await?;
+    if !source_items::join_run(&ctx.pool, scope, key, d.document_id, run)
+        .await
+        .map_err(internal)?
+    {
+        return Err(removed_meanwhile(page));
+    }
+    Ok(Some(d.document_id))
 }
 
 /// strata's `source`: the upload's filename (`upload:{job id}` without one) or the URL job's final

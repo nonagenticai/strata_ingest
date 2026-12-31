@@ -58,6 +58,10 @@ CREATE INDEX source_removals_observed ON source_removals (observed_at);
 -- the total that a large removal is measured against.
 ALTER TABLE source_items ADD COLUMN by_event boolean NOT NULL DEFAULT false;
 
+-- The sync run the page's document carries, and when that run started: a slower, older run must not
+-- take the document away from it. NULL: delivered before this migration, or never by a run.
+ALTER TABLE source_items ADD COLUMN source_run text, ADD COLUMN run_at timestamptz;
+
 -- A sitemap as last read, used again while its server answers 304 Not Modified.
 CREATE TABLE source_sitemaps (
   tenant     uuid        NOT NULL,

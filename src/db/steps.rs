@@ -49,10 +49,13 @@ pub enum StepKind {
     /// A crawl / sitemap parent job's last step, once its children have ended: removes the pages
     /// that are gone (`pipeline::retract`).
     Retract,
+    /// A further step of such a job: removes the pages a caller approved (`pipeline::retract`). A
+    /// kind of its own, so that during a rollout no replica claims it that does not know it.
+    RemoveApproved,
 }
 
 impl StepKind {
-    pub const ALL: [StepKind; 11] = [
+    pub const ALL: [StepKind; 12] = [
         StepKind::Discover,
         StepKind::Acquire,
         StepKind::Scan,
@@ -64,6 +67,7 @@ impl StepKind {
         StepKind::Bundle,
         StepKind::Deliver,
         StepKind::Retract,
+        StepKind::RemoveApproved,
     ];
 
     /// The value stored in `ingest_steps.kind`.
@@ -80,6 +84,7 @@ impl StepKind {
             StepKind::Bundle => "bundle",
             StepKind::Deliver => "deliver",
             StepKind::Retract => "retract",
+            StepKind::RemoveApproved => "remove_approved",
         }
     }
 
@@ -98,7 +103,7 @@ impl StepKind {
             StepKind::OcrPages | StepKind::Caption | StepKind::TranscribeSegment => 50,
             StepKind::Bundle => 60,
             StepKind::Deliver => 70,
-            StepKind::Retract => 80,
+            StepKind::Retract | StepKind::RemoveApproved => 80,
         }
     }
 }

@@ -184,7 +184,9 @@ pub fn step_deadline(kind: crate::db::steps::StepKind) -> std::time::Duration {
         StepKind::TranscribeSegment => STEP_DEADLINE_TRANSCRIBE_SEGMENT_S,
         StepKind::Deliver => STEP_DEADLINE_DELIVER_S,
         // Retract removes as many pages as Discover can find, one request each.
-        StepKind::Discover | StepKind::Retract => STEP_DEADLINE_DISCOVER_S,
+        StepKind::Discover | StepKind::Retract | StepKind::RemoveApproved => {
+            STEP_DEADLINE_DISCOVER_S
+        }
         StepKind::Acquire | StepKind::Scan | StepKind::Detect | StepKind::Bundle => {
             STEP_DEADLINE_DEFAULT_S
         }

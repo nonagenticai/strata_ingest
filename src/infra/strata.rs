@@ -5,7 +5,7 @@
 //! `{status: "existing", id, …}` for a duplicate (same content hash in that leaf), or
 //! `{status: "replaced", id, …}` for an item (`source_id` + `item_key`) whose text changed. Errors are
 //! `{"error": {"code", "message"}}`: 409 `leaf_full` (also `conflict`, `embed_model_mismatch`),
-//! 422 `invalid_target` (a router, for a strata whose leaves do not split) / `invalid_input`, 413 `payload_too_large`, 404 `not_found`.
+//! 422 `invalid_target` (a router, for a strata that shows no `managed`) / `invalid_input`, 413 `payload_too_large`, 404 `not_found`.
 //! Bearer auth; request bodies are capped at 16 MiB. Every call carries `X-Tenant-Id: <tenant uuid>`
 //! (a bare UUID: the job's / caller's tenant) for strata's tenant scoping (spec §8.6).
 
@@ -83,6 +83,8 @@ struct StoreView {
     chunk_count: i64,
     #[serde(default)]
     children: Vec<Uuid>,
+    #[serde(default)]
+    managed: Option<bool>,
 }
 
 /// What a store lookup tells: its kind and its parent (`None` for a root), and what a mirror of
@@ -97,6 +99,16 @@ pub struct StoreInfo {
     /// Chunks in the store's subtree (strata's rollup).
     pub chunk_count: i64,
     pub children: Vec<Uuid>,
+    /// Whether strata made the store itself. `None`: a strata that does not split stores.
+    pub managed: Option<bool>,
+}
+
+impl StoreInfo {
+    /// Whether strata takes documents at this store. A strata that says who made a store also takes
+    /// them at a router.
+    pub fn takes_documents(&self) -> bool {
+        self.kind == "leaf" || self.managed.is_some()
+    }
 }
 
 /// One document of `GET /api/stores/{id}/documents` (strata_rag `DocumentListItem`): what a
@@ -174,6 +186,9 @@ struct ErrorDetail {
     code: String,
     #[serde(default)]
     message: String,
+    /// Of a 409 `conflict`: whether the same request may succeed later.
+    #[serde(default)]
+    retryable: Option<bool>,
 }
 
 impl StrataClient {
@@ -200,14 +215,8 @@ impl StrataClient {
             .is_ok_and(|r| r.status().is_success())
     }
 
-    /// The store's kind (`"leaf"` / `"router"`); `None` when strata does not know the id.
-    /// Bounded by [`STORE_LOOKUP_TIMEOUT`]: the API calls it while a client waits.
-    pub async fn store_kind(&self, tenant: Uuid, store_id: Uuid) -> crate::Result<Option<String>> {
-        Ok(self.store(tenant, store_id).await?.map(|s| s.kind))
-    }
-
-    /// The store's kind and parent (`GET /api/stores/{id}` within `tenant`); `None` when strata
-    /// does not know the id for this tenant. Bounded by [`STORE_LOOKUP_TIMEOUT`].
+    /// The store (`GET /api/stores/{id}` within `tenant`); `None` when strata does not know the id
+    /// for this tenant. Bounded by [`STORE_LOOKUP_TIMEOUT`]: the API calls it while a client waits.
     pub async fn store(&self, tenant: Uuid, store_id: Uuid) -> crate::Result<Option<StoreInfo>> {
         let upstream = |message: String| IngestError::Upstream {
             service: SERVICE,
@@ -246,6 +255,7 @@ impl StrataClient {
             description: view.description,
             chunk_count: view.chunk_count,
             children: view.children,
+            managed: view.managed,
         }))
     }
 
@@ -330,8 +340,7 @@ impl StrataClient {
     }
 
     /// Whether `store` lists any document of `source_id`; `None` when strata does not know the
-    /// store. For a router strata lists the leaves it made itself when it split the store, not
-    /// those that somebody else made below it.
+    /// store. For a router strata lists the documents wherever a delivery to it would find them.
     pub async fn holds_source(
         &self,
         tenant: Uuid,
@@ -545,13 +554,14 @@ fn api_error(what: &str, status: StatusCode, body: &str) -> IngestError {
         (404, _) => IngestError::UnknownStore,
         (409, Some("pack_published")) => IngestError::PackPublished(message),
         (401 | 403 | 408 | 429 | 500..=599, _) => upstream(message),
+        (409, _) if detail.as_ref().is_some_and(|d| d.retryable == Some(true)) => upstream(message),
         _ => IngestError::InvalidInput(message),
     }
 }
 
 /// 422 naming platform knowledge (strata's licence check) is `provenance_rejected`.
-/// 404/413/422 and 409 `leaf_full` / `embed_model_mismatch` / `pack_published` are terminal; other 409s and 5xx (and 408/429) retry;
-/// 401/403 are `Auth`; any other 4xx is terminal.
+/// 404/413/422 and 409 `leaf_full` / `embed_model_mismatch` / `pack_published` are terminal, and so is a
+/// 409 that says a retry cannot help; other 409s and 5xx (and 408/429) retry; 401/403 are `Auth`; any other 4xx is terminal.
 fn classify_failure(status: u16, body: &str) -> StepError {
     let detail = serde_json::from_str::<ErrorBody>(body)
         .ok()
@@ -567,6 +577,9 @@ fn classify_failure(status: u16, body: &str) -> StepError {
         (409, Some("embed_model_mismatch")) => (ErrorClass::InvalidRequest, "embed_model_mismatch"),
         // The target store is in a published platform pack (frozen): the job's error, no retry.
         (409, Some("pack_published")) => (ErrorClass::InvalidRequest, "pack_published"),
+        (409, _) if detail.as_ref().is_some_and(|d| d.retryable == Some(false)) => {
+            (ErrorClass::InvalidRequest, "delivery_conflict")
+        }
         (409, _) => (ErrorClass::Retryable, "delivery_conflict"),
         (404, _) => (ErrorClass::InvalidRequest, "unknown_store"),
         (413, _) => (ErrorClass::InvalidRequest, "payload_too_large"),

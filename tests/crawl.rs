@@ -263,15 +263,16 @@ struct Held {
     refuses: std::sync::Mutex<HashSet<String>>,
     /// Item keys whose removal was asked for, in order.
     removals: std::sync::Mutex<Vec<String>>,
-    /// Item keys whose delivery is stored, but not answered while they are here.
+    /// Item keys whose delivery is stored, but not answered while they are here, and whose removal
+    /// waits.
     slow: std::sync::Mutex<HashSet<String>>,
-    /// Those of them being delivered.
+    /// Those of them being delivered or removed.
     waiting: std::sync::Mutex<HashSet<String>>,
     /// The store was deleted.
     no_store: std::sync::atomic::AtomicBool,
     /// The store was split: a router now, under the same id.
     split: std::sync::atomic::AtomicBool,
-    /// This strata takes and removes documents at a leaf only.
+    /// This strata splits no store: it takes and removes documents at a leaf only.
     old: std::sync::atomic::AtomicBool,
     /// The store that replaced this one: strata refuses removals at the old id.
     replaced_by: std::sync::Mutex<Option<Uuid>>,
@@ -321,6 +322,7 @@ async fn delete_item(
     if held.refuses.lock().unwrap().contains(&key) {
         return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
     }
+    held.answer_slowly(&key).await;
     let gone = held.items.lock().unwrap().remove(&(source_id, key));
     let deleted = u8::from(gone.is_some());
     axum::Json(json!({"deleted": deleted, "kept": 0, "stores": deleted, "refused_stores": []}))
@@ -363,7 +365,11 @@ async fn strata_mock() -> (String, Received, Arc<Held>) {
                 if id == leaf() {
                     let split = seen.split.load(std::sync::atomic::Ordering::SeqCst);
                     let kind = if split { "router" } else { "leaf" };
-                    (StatusCode::OK, axum::Json(json!({"id": id, "kind": kind})))
+                    let mut view = json!({"id": id, "kind": kind});
+                    if !seen.old.load(std::sync::atomic::Ordering::SeqCst) {
+                        view["managed"] = json!(false);
+                    }
+                    (StatusCode::OK, axum::Json(view))
                 } else {
                     (
                         StatusCode::NOT_FOUND,
@@ -2070,17 +2076,29 @@ impl Env {
     /// not answered yet.
     async fn delivering(&self, path: &str, key: &str) -> Uuid {
         self.held.slow.lock().unwrap().insert(page(key));
-        let body = json!({
-            "store_id": leaf(), "url": page(path), "source_id": "care-bus-crawl-1",
-            "options": {"captions": false},
-        });
-        let (_, v) = self.post(&body).await;
+        let job = self.url_job(path).await;
+        self.until_waiting(key).await;
+        job
+    }
+
+    /// A url job of page `path` that belongs to no run.
+    async fn url_job(&self, path: &str) -> Uuid {
+        let (_, v) = self
+            .post(&json!({
+                "store_id": leaf(), "url": page(path), "source_id": "care-bus-crawl-1",
+                "options": {"captions": false},
+            }))
+            .await;
+        Uuid::parse_str(v["jobs"][0]["job_id"].as_str().unwrap()).unwrap()
+    }
+
+    /// Until strata is at work on the page `key`, which is one of `Held::slow`.
+    async fn until_waiting(&self, key: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while !self.held.waiting.lock().unwrap().contains(&page(key)) {
-            assert!(tokio::time::Instant::now() < deadline, "{v}");
+            assert!(tokio::time::Instant::now() < deadline, "{key}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        Uuid::parse_str(v["jobs"][0]["job_id"].as_str().unwrap()).unwrap()
     }
 }
 
@@ -3145,6 +3163,9 @@ async fn an_event_reaches_no_page_outside_its_source() {
         "http://127.0.0.1/admin",
         "http://169.254.169.254/latest",
         "file:///etc/passwd",
+        // The crawl's host, in clear text and at another port.
+        "http://site.example.com/x",
+        "https://site.example.com:8443/x",
     ];
     let (s, v) = e
         .event(&key, &json!({"event_id": "e-1", "changed": outside}))
@@ -3182,6 +3203,18 @@ async fn a_page_behind_a_login_needs_the_credential_with_the_event() {
     let message = v["error"]["message"].as_str().unwrap();
     assert!(message.contains(&page("/a")), "{v}");
     assert_eq!((e.job_count().await, e.hits(&page("/a"))), (jobs, hits));
+
+    // A page by an address in clear text that once led to it: only its own address is asked.
+    let clear = "http://site.example.com/b";
+    e.sql("UPDATE source_items SET url = 'http://site.example.com/b' WHERE item_key LIKE '%/b'")
+        .await;
+    let v = json!({
+        "event_id": "e-0", "changed": [clear],
+        "auth": {"type": "cookie"}, "credentials": {"secret": SESSION},
+    });
+    let v = e.handled(&key, &v).await;
+    assert_eq!(state(&v, "/b"), "delivered", "{v}");
+    assert_eq!(e.hits(clear), 0);
 
     // The same event, now with the credential.
     e.rewrite("/a", "The text is new.");
@@ -3666,6 +3699,13 @@ async fn a_caller_approves_the_removal_of_the_pages_it_names() {
         v,
         json!({"job_id": run, "status": "running", "to_remove": 2})
     );
+    // A kind of its own: a replica that does not know approvals leaves it alone.
+    let waiting: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM ingest_steps WHERE status = 'pending'")
+            .fetch_all(&e.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(waiting, ["remove_approved"]);
     // One at a time.
     let (s, v) = e.approve(run, &["/3"]).await;
     assert_eq!(
@@ -3713,19 +3753,24 @@ async fn an_approval_names_only_pages_that_the_newest_run_left() {
     assert_eq!(e.held().await, hub(&["/", "/2", "/3", "/4"]));
 }
 
-/// A page that came back between the approval and its removal stays.
+/// A page that comes back while the approved removals run, before its own turn, stays.
 #[tokio::test]
 async fn an_approved_page_that_was_delivered_meanwhile_stays() {
     let e = env(star(&FOUR), 1).await;
     let (_, run) = e.held_run().await;
     assert_eq!(e.approve(run, &["/1", "/2"]).await.0, StatusCode::ACCEPTED);
-    sqlx::query("UPDATE source_items SET seen_at = now() WHERE item_key = $1")
-        .bind(page("/1"))
-        .execute(&e.db.pool)
-        .await
-        .unwrap();
-    e.run_to_end(run).await;
-    assert_eq!(e.held().await, hub(&["/", "/1", "/3", "/4"]));
+    e.held.slow.lock().unwrap().insert(page("/1"));
+    let workers = e.start_workers();
+    e.until_waiting("/1").await;
+    // The step has chosen both pages.
+    let pool = &e.db.pool;
+    let parent = jobs::job(pool, tenant(), run).await.unwrap();
+    let scope = Scope::of(&parent).unwrap();
+    assert!(source_items::touch(pool, scope, &page("/2")).await.unwrap());
+    e.held.slow.lock().unwrap().clear();
+    assert_eq!(e.ended(run).await["status"], "completed");
+    workers.stop().await;
+    assert_eq!(e.held().await, hub(&["/", "/2", "/3", "/4"]));
 }
 
 #[tokio::test]
@@ -3789,8 +3834,9 @@ async fn a_store_that_became_a_router_between_two_syncs_goes_on() {
     assert_eq!(e.held().await, hub(&["/", "/1", "/3", "/new"]));
     assert_eq!(e.items().await, e.held().await);
 
-    // strata may not list all that is below a router: the event is refused, and the key stays.
+    // An older strata lists nothing at a router: the event is refused, and the key stays.
     e.held.items.lock().unwrap().clear();
+    e.split_store(true);
     let jobs = e.job_count().await;
     let (s, v) = e.event(&key, &changed("e-2", &["/1"])).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
@@ -3798,19 +3844,30 @@ async fn a_store_that_became_a_router_between_two_syncs_goes_on() {
     let path = format!("/api/sources/{SOURCE}/event-keys");
     let (_, v) = e.call(reqwest::Method::GET, &path).await;
     assert_eq!(v["keys"].as_array().unwrap().len(), 1, "{v}");
+    // One that splits stores lists all there is: the source is gone, and its key ends.
+    e.split_store(false);
+    let (s, v) = e.event(&key, &changed("e-2", &["/1"])).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    let (_, v) = e.call(reqwest::Method::GET, &path).await;
+    assert_eq!(v["keys"], json!([]), "{v}");
 }
 
+/// The store becomes a router after the job was accepted.
 #[tokio::test]
 async fn an_old_strata_that_refuses_a_router_loses_nothing() {
     let e = env(star(&["/a", "/b"]), 1).await;
     let body = crawl_body(json!({"url": page("/")}));
     e.sync(&body).await;
     let before = e.held.items.lock().unwrap().clone();
-    e.split_store(true);
     e.rewrite("/a", "The second text.");
     e.relink("/", &["/a"]);
     let parent = e.accepted(&body).await;
+    e.split_store(true);
     let view = e.run_to_end(parent).await;
+    // The next job is refused before any page is read or converted.
+    let (s, v) = e.post(&body).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_target", "{v}");
     // Neither the pages nor the removal of /b count as done.
     assert_eq!(view["children"]["by_status"]["failed"], 2, "{view}");
     let errors: Vec<Value> =
@@ -3858,4 +3915,129 @@ async fn a_removal_at_a_replaced_store_fails_and_names_its_successor() {
     assert!(s.is_success(), "{v}");
     assert_eq!(e.run_to_end(parent).await["status"], "completed");
     assert_eq!(e.items().await, hub(&["/", "/a"]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runs that overlap: the caller of one deletes the documents of all others when it ends
+
+fn run_body(run: &str) -> Value {
+    let mut body = crawl_body(json!({"url": page("/")}));
+    body["source_run"] = json!(run);
+    body
+}
+
+impl Env {
+    /// The pages that `DELETE ?except_run=<run>` leaves: an item keeps the run it was last given.
+    fn left_after(&self, run: &str) -> Vec<String> {
+        let mut runs: HashMap<String, Value> = HashMap::new();
+        for body in self.received.lock().unwrap().iter() {
+            if let Some(run) = body.get("source_run") {
+                runs.insert(body["item_key"].as_str().unwrap().into(), run.clone());
+            }
+        }
+        let items = self.held.items.lock().unwrap();
+        let mut left: Vec<String> = items
+            .keys()
+            .map(|(_, key)| key.clone())
+            .filter(|key| runs[key] == run)
+            .collect();
+        left.sort();
+        left
+    }
+
+    async fn release(&self) {
+        self.sql("UPDATE ingest_steps SET run_after = now() WHERE status = 'pending'")
+            .await;
+    }
+
+    fn says(&self, path: &str, text: &str) -> bool {
+        self.held_text(&page(path)).as_str().unwrap().contains(text)
+    }
+}
+
+/// Another job reads /a after the newest run did, and delivers it first: a slower, older run or a
+/// url job without one.
+#[tokio::test]
+async fn a_run_keeps_the_pages_another_job_delivered_later_states_of() {
+    for by_a_run in [true, false] {
+        let e = env(star(&["/a", "/b"]), 1).await;
+        e.sync(&run_body("run-1")).await;
+        let older = e.paused(&run_body("run-2")).await;
+        e.rewrite("/a", "The second text.");
+        let newest = e.discovered(&run_body("run-3")).await;
+        e.rewrite("/a", "The third text.");
+        if by_a_run {
+            e.resume(older).await;
+        } else {
+            let job = e.url_job("/a").await;
+            assert_eq!(e.run_to_end(job).await["status"], "completed");
+        }
+        assert!(e.says("/a", "third"));
+        e.release().await;
+        assert_eq!(e.run_to_end(newest).await["status"], "completed");
+        assert!(e.says("/a", "third"), "an older text came back");
+        assert_eq!(e.left_after("run-3"), hub(&["/", "/a", "/b"]), "{by_a_run}");
+        assert_eq!(e.unnamed(newest).await, Vec::<String>::new());
+    }
+}
+
+/// The later state cannot be delivered again: its job is gone.
+#[tokio::test]
+async fn a_run_delivers_its_own_state_when_the_later_one_is_lost() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&run_body("run-1")).await;
+    let older = e.paused(&run_body("run-2")).await;
+    e.rewrite("/a", "The second text.");
+    let newest = e.discovered(&run_body("run-3")).await;
+    e.rewrite("/a", "The third text.");
+    e.resume(older).await;
+    e.sql("DELETE FROM ingest_artifacts WHERE job_id IN (SELECT job_id FROM source_items)")
+        .await;
+    e.release().await;
+    assert_eq!(e.run_to_end(newest).await["status"], "completed");
+    assert!(e.says("/a", "second"));
+    assert_eq!(e.left_after("run-3"), hub(&["/", "/a"]));
+    // The next run sees what strata has.
+    e.sync(&run_body("run-4")).await;
+    assert!(e.says("/a", "third"));
+}
+
+/// The older run ends last, whether it read the page before the newest one or after it.
+#[tokio::test]
+async fn an_older_run_takes_no_page_from_a_newer_one() {
+    for read_first in [true, false] {
+        let e = env(star(&["/a", "/b"]), 1).await;
+        e.sync(&run_body("run-1")).await;
+        let older = if read_first {
+            e.discovered(&run_body("run-2")).await
+        } else {
+            e.paused(&run_body("run-2")).await
+        };
+        e.rewrite("/a", "The second text.");
+        e.sync(&run_body("run-3")).await;
+        if !read_first {
+            e.rewrite("/a", "The third text.");
+        }
+        e.release().await;
+        assert_eq!(e.run_to_end(older).await["status"], "completed");
+        assert!(e.says("/a", if read_first { "second" } else { "third" }));
+        assert_eq!(e.left_after("run-3"), hub(&["/", "/a", "/b"]));
+        assert_eq!(e.unnamed(older).await, Vec::<String>::new());
+    }
+}
+
+/// Nobody takes over the result of a cancelled run, so a page does not stay with it.
+#[tokio::test]
+async fn a_page_leaves_a_later_run_that_was_cancelled() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&run_body("run-1")).await;
+    let older = e.paused(&run_body("run-2")).await;
+    let (cancelled, _) = e.sync(&run_body("run-3")).await;
+    sqlx::query("UPDATE ingest_jobs SET status = 'cancelled' WHERE id = $1")
+        .bind(cancelled)
+        .execute(&e.db.pool)
+        .await
+        .unwrap();
+    e.resume(older).await;
+    assert_eq!(e.left_after("run-2"), hub(&["/", "/a"]));
 }

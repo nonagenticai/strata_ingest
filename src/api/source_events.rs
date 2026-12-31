@@ -208,14 +208,13 @@ async fn still_there(ctx: &Ctx, s: Scope<'_>) -> Result<()> {
     {
         Some(true) => return Ok(()),
         Some(false) if !source_items::any(&ctx.pool, s).await? => return Ok(()),
-        // A router's documents may be in leaves that it does not list, so its keys stay.
+        // An older strata lists nothing at a router, whatever is below it, so the keys stay.
         Some(false)
             if ctx
                 .strata
-                .store_kind(s.tenant, s.store_id)
+                .store(s.tenant, s.store_id)
                 .await?
-                .as_deref()
-                == Some("router") =>
+                .is_some_and(|store| !store.takes_documents()) =>
         {
             return Err(IngestError::Conflict(format!(
                 "strata lists no document of source {} for router {}: it was removed, or its \
@@ -328,7 +327,12 @@ async fn in_scope(ctx: &Ctx, s: Scope<'_>, named: Named) -> Result<(Vec<EventIte
     for (u, removed) in pages {
         let url = u.to_string();
         if let Some(targets) = known.get(&url) {
-            take(url, targets.iter().any(|(_, signed)| *signed), removed);
+            // An address in clear text that led to an encrypted page is not asked with the credential.
+            let signed = targets.iter().any(|(_, signed)| *signed);
+            let clear = |url: &str| url.starts_with("http:");
+            if !(signed && clear(&url) && targets.iter().any(|(key, _)| !clear(key))) {
+                take(url, signed, removed);
+            }
             // Only a page's own address proves that it is gone.
             for (key, signed) in targets {
                 take(key.clone(), *signed, removed);

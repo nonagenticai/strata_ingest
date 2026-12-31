@@ -48,6 +48,11 @@ fn router_store() -> Uuid {
     Uuid::parse_str("0199e1a0-0000-7000-8000-0000000000f2").unwrap()
 }
 
+/// A router as a strata shows it that takes documents at a leaf only: without `managed`.
+fn old_router() -> Uuid {
+    Uuid::parse_str("0199e1a0-0000-7000-8000-0000000000f3").unwrap()
+}
+
 /// strata stand-in: `GET /api/stores/{id}` (leaf / router / 404) and `GET /health`.
 async fn strata_mock() -> String {
     let app = Router::new()
@@ -60,6 +65,11 @@ async fn strata_mock() -> String {
                         axum::Json(json!({"id": id, "kind": "leaf"})),
                     )
                 } else if id == router_store() {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({"id": id, "kind": "router", "managed": false})),
+                    )
+                } else if id == old_router() {
                     (
                         StatusCode::OK,
                         axum::Json(json!({"id": id, "kind": "router"})),
@@ -341,12 +351,15 @@ async fn tenant_isolation() {
 // Upload validation
 
 #[tokio::test]
-async fn an_unknown_store_is_404_and_a_leaf_or_a_router_is_accepted() {
+async fn a_job_is_refused_for_a_store_that_strata_takes_no_documents_at() {
     let e = env().await;
     let file = [("a.txt", b"hello world".to_vec())];
     let (s, v) = e.upload(TOKEN_A, form(Uuid::now_v7(), &file)).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_error(&v, "unknown_store");
+    let (s, v) = e.upload(TOKEN_A, form(old_router(), &file)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_error(&v, "invalid_target");
     assert_eq!(e.job_count().await, 0);
     assert!(e.keys().await.is_empty(), "{:?}", e.keys().await);
     for store in [leaf(), router_store()] {
@@ -2348,7 +2361,7 @@ async fn startup_retries_the_db_until_it_comes_up_then_gives_up_after_the_deadli
     let mut late = target.clone();
     late.set_host(Some("127.0.0.1")).unwrap();
     late.set_port(Some(port)).unwrap();
-    let pool = strata_ingest::db::connect_lazy(late.as_str()).unwrap();
+    let pool = strata_ingest::db::connect_lazy(late.as_str(), 1).unwrap();
     let forwarder = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(2500)).await;
         let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -2376,7 +2389,7 @@ async fn startup_retries_the_db_until_it_comes_up_then_gives_up_after_the_deadli
     forwarder.abort();
     pool.close().await;
 
-    let never = strata_ingest::db::connect_lazy("postgres://x:y@127.0.0.1:1/none").unwrap();
+    let never = strata_ingest::db::connect_lazy("postgres://x:y@127.0.0.1:1/none", 1).unwrap();
     let t0 = Instant::now();
     let r = strata_ingest::db::migrate_with_retry(&never, Duration::from_secs(3)).await;
     assert!(r.is_err());

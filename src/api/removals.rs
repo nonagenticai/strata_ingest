@@ -2,7 +2,7 @@
 //! source although it did not find them, and the caller's word that some of them go.
 //!
 //! Unlike `accept_removals`, which lets a new run remove whatever it then misses, an approval names
-//! the pages somebody looked at. They are removed by a `retract` step of the same job
+//! the pages somebody looked at. They are removed by a `remove_approved` step of the same job
 //! (`pipeline::retract`), which checks each again. A page the caller has removed from strata itself
 //! is approved the same way: strata confirms that it is gone, and it is forgotten here.
 
