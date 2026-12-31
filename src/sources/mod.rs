@@ -209,7 +209,41 @@ fn cut(s: &str, max: usize) -> &str {
     }
 }
 
-/// Renders record number `n` (1-based) of a source. `noun` names a record in titles (`Item`,
+/// The records' names at the source: the value of `field` in each, trimmed. Every record must have
+/// one, no longer than strata takes ([`MAX_ITEM_KEY_CHARS`]), and no two the same: replacing by a
+/// name that is not a record's own would lose records.
+///
+/// [`MAX_ITEM_KEY_CHARS`]: crate::db::source_items::MAX_ITEM_KEY_CHARS
+pub fn record_keys(records: &[Record], field: &str) -> Result<Vec<String>, SourceError> {
+    let mut seen = std::collections::HashMap::new();
+    let refused = |m: String| SourceError::invalid("invalid_key_field", m);
+    let mut names = Vec::with_capacity(records.len());
+    for (i, r) in records.iter().enumerate() {
+        let n = i + 1;
+        let name = r
+            .iter()
+            .find(|(k, _)| k == field)
+            .map_or("", |(_, v)| v.trim());
+        if name.is_empty() {
+            return Err(refused(format!("record {n} has no `{field}`")));
+        }
+        if name.chars().count() > crate::db::source_items::MAX_ITEM_KEY_CHARS {
+            return Err(refused(format!(
+                "record {n}: `{field}` is too long for a key"
+            )));
+        }
+        if let Some(first) = seen.insert(name, n) {
+            return Err(refused(format!(
+                "records {first} and {n} have the same `{field}`"
+            )));
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+/// Renders record number `n` (1-based) of a source, or the one named `item_key`: its title and
+/// label then do not depend on where it stands among the others. `noun` names a record in titles (`Item`,
 /// `Row`); `label` is the strata `source` prefix (the source URL without its query).
 pub fn render(
     record: &Record,
@@ -218,7 +252,9 @@ pub fn render(
     noun: &str,
     label: &str,
     source_id: Option<&str>,
+    item_key: Option<&str>,
 ) -> RecordDoc {
+    let name = item_key.map_or_else(|| n.to_string(), |k| cut(&one_line(k), 120).to_string());
     let value_of = |field: &str| {
         record
             .iter()
@@ -238,7 +274,7 @@ pub fn render(
         .iter()
         .find_map(|m| value_of(&m.source_field).map(|v| (m, v)))
         .map(|(m, v)| format!("{} {}", m.entity, cut(&one_line(v), 120)))
-        .unwrap_or_else(|| format!("{noun} {n}"));
+        .unwrap_or_else(|| format!("{noun} {name}"));
     let fields: Vec<String> = record.iter().map(|(k, v)| format!("{k}: {v}")).collect();
     let text = if header.is_empty() {
         fields.join("\n")
@@ -258,7 +294,7 @@ pub fn render(
     RecordDoc {
         title,
         text,
-        source: format!("{label}#{}-{n}", noun.to_ascii_lowercase()),
+        source: format!("{label}#{}-{name}", noun.to_ascii_lowercase()),
         metadata: (!meta.is_empty()).then_some(Value::Object(meta)),
     }
 }
@@ -301,6 +337,7 @@ mod tests {
             "Item",
             "https://api.example.com/customers",
             Some("src-1"),
+            None,
         );
         assert_eq!(
             d.text,
@@ -317,6 +354,23 @@ mod tests {
     }
 
     #[test]
+    fn a_keyed_record_is_the_same_document_wherever_it_stands() {
+        let records = [
+            rec(&[("id", "7"), ("a", "x")]),
+            rec(&[("id", " 9 "), ("a", "y")]),
+        ];
+        assert_eq!(record_keys(&records, "id").unwrap(), ["7", "9"]);
+        let at = |n| render(&records[1], &[], n, "Row", "https://x/t", None, Some("9"));
+        assert_eq!(at(2), at(5));
+        assert_eq!(at(2).source, "https://x/t#row-9");
+
+        let code = |r: &[Record], f: &str| record_keys(r, f).unwrap_err().code;
+        assert_eq!(code(&records, "missing"), "invalid_key_field");
+        let twice = [records[0].clone(), records[0].clone()];
+        assert_eq!(code(&twice, "id"), "invalid_key_field");
+    }
+
+    #[test]
     fn without_mapping_the_text_is_the_fields() {
         let d = render(
             &rec(&[("a", "1")]),
@@ -324,6 +378,7 @@ mod tests {
             7,
             "Row",
             "https://x.example/t.csv",
+            None,
             None,
         );
         assert_eq!(d.text, "a: 1");

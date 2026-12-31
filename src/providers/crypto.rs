@@ -60,6 +60,14 @@ fn store_aad(tenant: Uuid, store: Uuid, cap: Capability) -> Vec<u8> {
     v
 }
 
+/// A source credential's associated data; its suffix is no [`Capability`] name.
+fn source_aad(tenant: Uuid, job: Uuid) -> Vec<u8> {
+    let mut v = tenant.as_bytes().to_vec();
+    v.extend_from_slice(job.as_bytes());
+    v.extend_from_slice(b"source_credential");
+    v
+}
+
 /// The 32 key bytes of a `STRATA_INGEST_PROVIDER_KEY` value. Errors name the variable, never
 /// the value.
 pub fn decode_key(raw: &str) -> Result<[u8; 32]> {
@@ -113,6 +121,18 @@ impl KeyCipher {
                  (wrong key, or the row was altered)",
                 cap.as_str()
             )
+        })
+    }
+
+    /// Seals the credential of source run `job` (`source_credentials`).
+    pub fn seal_source(&self, tenant: Uuid, job: Uuid, secret: &Secret) -> Result<Sealed> {
+        self.seal_aad(&source_aad(tenant, job), secret)
+    }
+
+    /// The credential sealed by [`KeyCipher::seal_source`] for exactly `(tenant, job)`.
+    pub fn open_source(&self, tenant: Uuid, job: Uuid, sealed: &Sealed) -> Result<Secret> {
+        self.open_aad(&source_aad(tenant, job), sealed, || {
+            format!("the credential of job {job} does not decrypt with {KEY_ENV}")
         })
     }
 

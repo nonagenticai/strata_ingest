@@ -10,6 +10,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
+use crate::db::source_credentials::{self, Stored};
 use crate::db::steps::{self, ClaimedStep, StepKind};
 use crate::error::{IngestError, Result};
 use crate::limits::MAX_CHILD_IDS;
@@ -172,13 +173,30 @@ async fn insert_job(
 
 /// [`create_with_id`] with an initial `meta` (e.g. `{"source_id"}`).
 pub async fn create_with_meta(pool: &PgPool, id: Uuid, new: NewJob, meta: &Value) -> Result<Uuid> {
-    create_first(pool, id, new, meta, StepKind::Acquire).await
+    create_first(pool, id, new, meta, StepKind::Acquire, None).await
 }
 
 /// Creates a `queued` crawl / sitemap parent job and its `Discover` step in one transaction
 /// (`pipeline::discover` then creates the url children).
-pub async fn create_discovery(pool: &PgPool, id: Uuid, new: NewJob, meta: &Value) -> Result<Uuid> {
-    create_first(pool, id, new, meta, StepKind::Discover).await
+pub async fn create_discovery(
+    pool: &PgPool,
+    id: Uuid,
+    new: NewJob,
+    meta: &Value,
+    credential: Option<&Stored>,
+) -> Result<Uuid> {
+    create_first(pool, id, new, meta, StepKind::Discover, credential).await
+}
+
+/// [`create_with_meta`] for a url job of a site behind a login.
+pub async fn create_with_credential(
+    pool: &PgPool,
+    id: Uuid,
+    new: NewJob,
+    meta: &Value,
+    credential: Option<&Stored>,
+) -> Result<Uuid> {
+    create_first(pool, id, new, meta, StepKind::Acquire, credential).await
 }
 
 async fn create_first(
@@ -187,10 +205,14 @@ async fn create_first(
     new: NewJob,
     meta: &Value,
     first: StepKind,
+    credential: Option<&Stored>,
 ) -> Result<Uuid> {
     check_ids(id, &new)?;
     let mut tx = pool.begin().await?;
     insert_job(&mut tx, id, &new, meta, "queued", None).await?;
+    if let Some(c) = credential {
+        source_credentials::insert(&mut tx, id, c).await?;
+    }
     steps::enqueue(&mut tx, id, first, "", Value::Object(Default::default())).await?;
     tx.commit().await?;
     Ok(id)

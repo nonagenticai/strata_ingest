@@ -8,6 +8,7 @@ pub mod discover;
 pub mod figures;
 pub mod page_images;
 pub mod router;
+pub mod site_auth;
 pub mod steps;
 pub mod triage;
 

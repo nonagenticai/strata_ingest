@@ -18,6 +18,7 @@ use crate::doc_fields::{DocFields, ProvenanceIn};
 use crate::error::{IngestError, Result};
 use crate::netguard::validate_url;
 use crate::pipeline::Ctx;
+use crate::pipeline::site_auth::{self, SiteAuthIn};
 use crate::pipeline::triage::OcrMode;
 use crate::providers::registry::{ProbeOutcome, ProvidersView, PutProviders, TestProviderBody};
 
@@ -262,6 +263,9 @@ struct UrlJobsIn {
     supersedes: Option<Vec<String>>,
     #[serde(default)]
     provenance: Option<ProvenanceIn>,
+    /// `{"type": "bearer" | "basic" | "cookie"}` with `credentials`, for pages behind a login.
+    #[serde(default)]
+    auth: Option<SiteAuthIn>,
 }
 
 /// A `urls` item as an object: the URL and this document's own `topic_keys` / `supersedes` /
@@ -295,7 +299,12 @@ fn url_item(i: usize, v: Value) -> Result<(String, DocFields)> {
     }
 }
 
-async fn url_jobs(ctx: &Ctx, tenant: Uuid, body: Value) -> Result<Vec<Uuid>> {
+async fn url_jobs(ctx: &Ctx, tenant: Uuid, mut body: Value) -> Result<Vec<Uuid>> {
+    // First: the credential leaves the body, so nothing below can echo it.
+    let secret = match body.as_object_mut() {
+        Some(o) => super::sources::take_secret(o)?,
+        None => None,
+    };
     let b: UrlJobsIn =
         serde_json::from_value(body).map_err(|e| bad(format!("invalid body: {e}")))?;
     let items = match (b.url, b.urls) {
@@ -312,6 +321,25 @@ async fn url_jobs(ctx: &Ctx, tenant: Uuid, body: Value) -> Result<Vec<Uuid>> {
         .into_iter()
         .map(|(u, f)| validate_url(&u).map(|u| (u, f)))
         .collect::<Result<Vec<_>>>()?;
+    let auth = match (b.auth, secret) {
+        (None, None) => None,
+        (Some(a), Some(s)) => {
+            let mut origins = items
+                .iter()
+                .map(|(u, _)| url::Url::parse(u).map(|u| site_auth::origin(&u)).ok());
+            let first = origins.next();
+            if origins.any(|o| Some(o) != first) {
+                return Err(bad("one `credentials` is for the URLs of one origin"));
+            }
+            Some((a, s))
+        }
+        _ => {
+            return Err(bad(
+                "`auth` {\"type\": \"bearer|basic|cookie\"} and `credentials` \
+                 {\"secret\": \"…\"} go together",
+            ));
+        }
+    };
     let options = parse_options(b.options)?;
     let source_id = parse_source_id(b.source_id)?;
     let source_run = parse_source_run(b.source_run, source_id.as_deref())?;
@@ -321,15 +349,26 @@ async fn url_jobs(ctx: &Ctx, tenant: Uuid, body: Value) -> Result<Vec<Uuid>> {
     super::store_providers::record_lineage(ctx, tenant, b.store_id).await?;
     let mut ids = Vec::with_capacity(items.len());
     for (url, own) in items {
+        let id = Uuid::now_v7();
+        let mut source = json!({ "kind": "url", "url": url });
+        let credential = match &auth {
+            None => None,
+            Some((a, secret)) => {
+                source["auth"] = json!(a.kind);
+                let url = url::Url::parse(&url).map_err(|e| bad(e.to_string()))?;
+                Some(site_auth::seal(ctx, tenant, id, &url, a, secret)?)
+            }
+        };
         let new = NewJob {
             tenant,
             store_id: b.store_id,
-            source: json!({ "kind": "url", "url": url }),
+            source,
             options: options.clone(),
         };
         let mut meta = meta.clone();
         fields.overlay(&own).add_to(&mut meta);
-        ids.push(jobs::create_with_meta(&ctx.pool, Uuid::now_v7(), new, &meta).await?);
+        jobs::create_with_credential(&ctx.pool, id, new, &meta, credential.as_ref()).await?;
+        ids.push(id);
     }
     Ok(ids)
 }
