@@ -1342,9 +1342,10 @@ async fn a_credential_goes_to_its_origin_only_and_is_removed_with_the_run() {
 async fn a_credential_stays_while_a_child_is_open() {
     let e = env(site(), 10).await;
     let parent = e.accepted(&signed_in(json!({"url": page("/")}))).await;
-    let child = e
-        .accepted(&json!({"store_id": leaf(), "url": page("/a")}))
+    let (_, v) = e
+        .post(&json!({"store_id": leaf(), "url": page("/a")}))
         .await;
+    let child: Uuid = serde_json::from_value(v["jobs"][0]["job_id"].clone()).unwrap();
     let end = "UPDATE ingest_jobs SET status = 'completed' WHERE id = $1";
     let pool = &e.db.pool;
     sqlx::query("UPDATE ingest_jobs SET parent_job_id = $1 WHERE id = $2")
