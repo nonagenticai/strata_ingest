@@ -905,6 +905,7 @@ mod tests {
             job_id: None,
             fetched_at: at(fetched_at),
             signed_in: None,
+            source_run: None,
         }
     }
 
