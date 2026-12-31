@@ -25,8 +25,10 @@ use common::{FakeStorage, STORAGE_BUCKET, TestDb};
 use strata_ingest::api::source_events::hmac_sha256;
 use strata_ingest::config::{Config, Mode, ProvidersFile, Region, Secret};
 use strata_ingest::db::source_items::{self, Scope};
-use strata_ingest::db::{jobs, source_credentials, steps};
-use strata_ingest::limits::{EVENT_MAX_OPEN, Limits, SITEMAP_MAX_CHILD_SITEMAPS};
+use strata_ingest::db::{jobs, source_credentials, source_events, steps};
+use strata_ingest::limits::{
+    EVENT_MAX_OPEN, EVENT_MAX_PAGES_PER_HOUR, Limits, SITEMAP_MAX_CHILD_SITEMAPS,
+};
 use strata_ingest::netguard::Resolution;
 use strata_ingest::pipeline::{Ctx, discover, run_step};
 use strata_ingest::sources::fetch::FetchOpts;
@@ -180,6 +182,8 @@ struct Maps {
     port: std::sync::atomic::AtomicU16,
     /// The `ETag` of `sitemap.xml`, which then answers 304 to whoever has it.
     etag: std::sync::Mutex<Option<String>>,
+    /// `sitemap.xml` names one page more than before.
+    grown: std::sync::atomic::AtomicBool,
     hits: std::sync::Mutex<HashMap<String, usize>>,
 }
 
@@ -199,16 +203,26 @@ async fn sitemap_handler(
     match path.as_str() {
         "sitemap.xml" => {
             let has = headers.get("if-none-match").and_then(|v| v.to_str().ok());
-            if etag.is_some() && has == etag.as_deref() {
+            // Its `Last-Modified` never changes, whatever the sitemap names.
+            if (etag.is_some() && has == etag.as_deref())
+                || headers.contains_key("if-modified-since")
+            {
                 return StatusCode::NOT_MODIFIED.into_response();
             }
-            let mut resp = xml(urlset(&[
+            let mut pages = vec![
                 page("/docs/a"),
                 page("/docs/b"),
                 page("/old/docs/c"),
                 page("/blog/d"),
                 page("/docs/a#again"),
-            ]));
+            ];
+            if maps.grown.load(std::sync::atomic::Ordering::SeqCst) {
+                pages.push(page("/docs/new"));
+            }
+            let mut resp = xml(urlset(&pages));
+            let stale = "Mon, 05 Oct 2026 08:00:00 GMT";
+            resp.headers_mut()
+                .insert("last-modified", stale.parse().unwrap());
             if let Some(etag) = etag {
                 resp.headers_mut().insert("etag", etag.parse().unwrap());
             }
@@ -253,6 +267,8 @@ struct Held {
     slow: std::sync::Mutex<HashSet<String>>,
     /// Those of them being delivered.
     waiting: std::sync::Mutex<HashSet<String>>,
+    /// The store was deleted.
+    no_store: std::sync::atomic::AtomicBool,
 }
 
 impl Held {
@@ -282,6 +298,24 @@ async fn delete_item(
         .into_response()
 }
 
+/// `GET /api/stores/{id}/documents?limit=1&source_id=`: whether the source has a document.
+async fn list_documents(
+    State(held): State<Arc<Held>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if held.no_store.load(std::sync::atomic::Ordering::SeqCst) {
+        let body = json!({"error": {"code": "not_found", "message": "no"}});
+        return (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
+    }
+    let items = held.items.lock().unwrap();
+    let first = items.iter().find(|((s, _), _)| *s == q["source_id"]);
+    let page: Vec<Value> = first
+        .map(|(_, (id, _))| json!({"id": id}))
+        .into_iter()
+        .collect();
+    axum::Json(json!({"items": page, "next": null})).into_response()
+}
+
 /// An item (`source_id` + `item_key`) keeps its document id: `existing` for the same text,
 /// `replaced` for another. A document without a key is always `created`.
 async fn strata_mock() -> (String, Received, Arc<Held>) {
@@ -290,6 +324,7 @@ async fn strata_mock() -> (String, Received, Arc<Held>) {
     let (out, held_out) = (received.clone(), held.clone());
     let removals = Router::new()
         .route("/api/sources/{source_id}/documents", delete(delete_item))
+        .route("/api/stores/{id}/documents", get(list_documents))
         .with_state(held.clone());
     let app = Router::new()
         .route(
@@ -409,6 +444,7 @@ async fn env_with(scraper: Scraper, limits: Limits) -> Env {
         database_url: db.url.clone(),
         bind: "127.0.0.1:0".parse().unwrap(),
         licence: None,
+        source_events: true,
         tokens: vec![(tenant(), Secret::new(TOKEN))],
         storage_url: storage.url.clone(),
         storage_bucket: STORAGE_BUCKET.to_string(),
@@ -3004,7 +3040,10 @@ async fn of_two_events_the_later_read_counts_whichever_ends_last() {
     let (_, v) = e.event(&key, &first).await;
     let job: Uuid = serde_json::from_value(v["job_id"].clone()).unwrap();
     for kind in [steps::StepKind::Discover, steps::StepKind::Acquire] {
-        let step = steps::claim_next(pool, 10).await.unwrap().expect("a step");
+        let step = steps::claim_next_of(pool, 10, true)
+            .await
+            .unwrap()
+            .expect("a step");
         assert_eq!(step.kind, kind);
         let (out, next) = run_step(&e.ctx, &step).await.expect("runs");
         steps::complete_and_enqueue(pool, &step, out, &next)
@@ -3046,6 +3085,16 @@ async fn many_removals_are_held_also_when_they_come_in_small_events() {
     assert_eq!(v["held"], json!({"known": 8, "to_remove": 3}), "{v}");
     assert_eq!(state(&v, "/3"), "kept", "{v}");
     assert_eq!(e.held().await.len(), 6);
+    // Those of more than 24 hours ago no longer count.
+    e.sql("UPDATE source_events SET received_at = now() - interval '23 hours'")
+        .await;
+    let v = e.handled(&key, &removed("e-3", &["/3"])).await;
+    assert_eq!(v["held"], json!({"known": 8, "to_remove": 3}), "{v}");
+    e.sql("UPDATE source_events SET received_at = now() - interval '25 hours'")
+        .await;
+    let v = e.handled(&key, &removed("e-4", &["/3"])).await;
+    assert_eq!(state(&v, "/3"), "gone", "{v}");
+    assert_eq!(e.held().await.len(), 5);
     // A sync that accepts removals settles it.
     body["accept_removals"] = json!(true);
     e.relink("/", &["/5", "/6", "/7"]);
@@ -3190,7 +3239,7 @@ async fn an_event_does_not_wait_behind_a_backlog_and_does_not_take_every_worker(
     }
     let mut order = vec![];
     for _ in 0..3 {
-        let step = steps::claim_next(&e.db.pool, 10).await.unwrap();
+        let step = steps::claim_next_of(&e.db.pool, 10, true).await.unwrap();
         order.push(step.expect("a step").job_id);
     }
     assert_eq!(order, [events[0], older, events[1]]);
@@ -3208,7 +3257,455 @@ async fn an_unchanged_sitemap_is_not_downloaded_again() {
     let (second, view) = e.sync(&body).await;
     assert_eq!(unchanged(&view), 1, "{view}");
     assert_eq!(e.delivered(second).await.len(), 4);
+    // Not for ever: a server may be wrong about it.
+    e.sql("UPDATE source_sitemaps SET read_at = now() - interval '8 days'")
+        .await;
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(unchanged(&view), 0, "{view}");
     *e.maps.etag.lock().unwrap() = Some("\"v2\"".into());
     let (_, view) = e.sync(&body).await;
     assert_eq!(unchanged(&view), 0, "{view}");
+}
+
+/// Its server answers 304 to `If-Modified-Since` although the sitemap names a new page, and one
+/// with a weak `ETag` promises no more.
+#[tokio::test]
+async fn a_sitemap_that_wrongly_seems_unchanged_hides_no_page() {
+    for etag in [None, Some("W/\"v1\"".to_string())] {
+        let e = env(Scraper::default(), 10).await;
+        let mut body = sitemap_body(json!({"url": e.map("sitemap.xml")}));
+        body["source_id"] = json!("map-1");
+        *e.maps.etag.lock().unwrap() = etag;
+        e.sync(&body).await;
+        let grown = &e.maps.grown;
+        grown.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (second, view) = e.sync(&body).await;
+        assert_eq!(view["steps"][0]["output"]["sitemaps_unchanged"], 0);
+        let pages = e.delivered(second).await;
+        assert!(pages.contains_key(&page("/docs/new")), "{view}");
+    }
+}
+
+impl Env {
+    /// Syncs pages, has a crawl read the new page /x and not deliver it yet, and sends an event that
+    /// /x and `also` went. Returns the event's answer at its end, and the crawl's end.
+    async fn new_page_removed_during_a_crawl(&self, also: &[&str]) -> (Value, Value) {
+        let body = crawl_body(json!({"url": page("/")}));
+        self.sync(&body).await;
+        self.relink("/", &["/1", "/2", "/3", "/4", "/x"]);
+        let crawl = self.discovered(&body).await;
+        let key = self.event_key(SOURCE).await;
+        let mut paths = vec!["/x"];
+        paths.extend(also);
+        for path in &paths {
+            self.fails(path, "HTTP 410: Gone");
+        }
+        let event = self.handled(&key, &removed("e-1", &paths)).await;
+        assert_eq!(state(&event, "/x"), "gone", "{event}");
+        self.sql("UPDATE ingest_steps SET run_after = now() WHERE status = 'pending'")
+            .await;
+        (event, self.run_to_end(crawl).await)
+    }
+}
+
+const FOUR: [&str; 4] = ["/1", "/2", "/3", "/4"];
+
+#[tokio::test]
+async fn a_crawl_does_not_bring_back_a_page_it_had_just_discovered() {
+    let e = env(star(&FOUR), 1).await;
+    let (_, crawl) = e.new_page_removed_during_a_crawl(&[]).await;
+    assert_eq!(crawl["status"], "completed", "{crawl}");
+    assert_eq!(e.held().await, hub(&["/", "/1", "/2", "/3", "/4"]));
+    // A later read counts again.
+    e.scraper.broken.lock().unwrap().clear();
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    assert!(e.held().await.contains(&page("/x")));
+}
+
+#[tokio::test]
+async fn nor_when_the_removals_of_the_event_are_held() {
+    let e = env(star(&FOUR), 1).await;
+    let (event, _) = e.new_page_removed_during_a_crawl(&["/1", "/2", "/3"]).await;
+    assert!(event["held"].is_object(), "{event}");
+    assert_eq!(e.held().await, hub(&["/", "/1", "/2", "/3", "/4"]));
+}
+
+#[tokio::test]
+async fn nor_when_strata_fails_to_remove_a_page_of_the_event() {
+    let e = env(star(&FOUR), 1).await;
+    e.held.refuses.lock().unwrap().insert(page("/1"));
+    let (event, _) = e.new_page_removed_during_a_crawl(&["/1"]).await;
+    assert_eq!(event["error"]["code"], "removal_unavailable", "{event}");
+    assert_eq!(e.held().await, hub(&["/", "/1", "/2", "/3", "/4"]));
+}
+
+#[tokio::test]
+async fn a_page_behind_a_login_goes_when_its_removal_was_announced() {
+    let mut s = star(&["/a", "/b"]);
+    s.private = hub(&["/", "/a", "/b"]).into_iter().collect();
+    let e = env(s, 1).await;
+    e.sync(&signed_in(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    // Without the credential every page seems gone: such an event is refused.
+    let (s, v) = e.event(&key, &removed("e-1", &["/a"])).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    e.fails("/a", "HTTP 404: Not Found");
+    e.fails("/b", "HTTP 404: Not Found");
+    let event = json!({
+        "event_id": "e-2", "removed": hub(&["/a"]), "changed": hub(&["/b"]),
+        "auth": {"type": "cookie"}, "credentials": {"secret": SESSION},
+    });
+    let v = e.handled(&key, &event).await;
+    assert_eq!(state(&v, "/a"), "gone", "{v}");
+    assert_eq!(state(&v, "/b"), "kept", "{v}");
+    assert_eq!(e.held().await, hub(&["/", "/b"]));
+}
+
+#[tokio::test]
+async fn an_event_of_a_sitemap_source_reaches_its_pages_and_its_host() {
+    let e = env(Scraper::default(), 1).await;
+    let mut body = sitemap_body(json!({"url": e.map("sitemap.xml"), "include": ["/docs/"]}));
+    body["source_id"] = json!(SOURCE);
+    e.sync(&body).await;
+    let key = e.event_key(SOURCE).await;
+    // The sitemap lists pages of another host: those it listed are of the source, others are not.
+    let v = e
+        .handled(&key, &changed("e-1", &["/docs/a", "/docs/new"]))
+        .await;
+    assert_eq!(state(&v, "/docs/a"), "delivered", "{v}");
+    let refused = json!([{"url": page("/docs/new"), "reason": "out_of_scope"}]);
+    assert_eq!(v["refused"], refused, "{v}");
+}
+
+#[tokio::test]
+async fn pages_an_event_added_do_not_loosen_the_limit_on_removals() {
+    let e = env(star(&["/1", "/2", "/3", "/4", "/5", "/6", "/7"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let key = e.event_key(SOURCE).await;
+    let new: Vec<String> = (0..20).map(|n| format!("/new/{n}")).collect();
+    let new: Vec<&str> = new.iter().map(String::as_str).collect();
+    e.handled(&key, &changed("e-1", &new)).await;
+    let gone = ["/1", "/2", "/3"];
+    for path in gone {
+        e.fails(path, "HTTP 404: Not Found");
+    }
+    let held = json!({"known": 8, "to_remove": 3});
+    let v = e.handled(&key, &removed("e-2", &gone)).await;
+    assert_eq!(v["held"], held, "{v}");
+    // Nor in the sync that finds them for the first time.
+    let mut found = vec!["/4", "/5", "/6", "/7"];
+    found.extend(&new);
+    e.relink("/", &found);
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(view["meta"]["held"], held, "{view}");
+    // From then on they are pages like any other.
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(view["steps"][1]["output"]["known"], 28, "{view}");
+}
+
+#[tokio::test]
+async fn a_page_of_an_event_joins_no_run_that_failed() {
+    let e = env(star(&["/a"]), 1).await;
+    let mut body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let key = e.event_key(SOURCE).await;
+    let run = |text: &str, id: &str| {
+        e.rewrite("/a", text);
+        e.received.lock().unwrap().clear();
+        changed(id, &["/a"])
+    };
+    body["source_run"] = json!("run-4");
+    let cancelled = e.accepted(&body).await;
+    assert_eq!(e.cancel(cancelled).await.0, StatusCode::OK);
+    e.handled(&key, &run("The second text.", "e-1")).await;
+    assert_eq!(e.received.lock().unwrap()[0]["source_run"], "run-3");
+    // One under way will be the source's: its caller then deletes the documents of the others.
+    body["source_run"] = json!("run-5");
+    e.paused(&body).await;
+    e.handled(&key, &run("The third text.", "e-2")).await;
+    assert_eq!(e.received.lock().unwrap()[0]["source_run"], "run-5");
+}
+
+#[tokio::test]
+async fn the_keys_of_a_removed_source_or_store_end() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let path = format!("/api/sources/{SOURCE}/event-keys");
+    let refused = async |key: &Key, id: &str| {
+        let jobs = e.job_count().await;
+        let (s, v) = e.event(key, &changed(id, &["/a"])).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+        assert_eq!(e.job_count().await, jobs);
+        let (_, v) = e.call(reqwest::Method::GET, &path).await;
+        assert_eq!(v["keys"], json!([]), "{v}");
+    };
+    let key = e.event_key(SOURCE).await;
+    let held = std::mem::take(&mut *e.held.items.lock().unwrap());
+    refused(&key, "e-1").await;
+    // Back again, the source does not know the old key.
+    *e.held.items.lock().unwrap() = held;
+    let (s, _) = e.event(&key, &changed("e-1", &["/a"])).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let key = e.event_key(SOURCE).await;
+    e.handled(&key, &changed("e-2", &["/a"])).await;
+    let gone = &e.held.no_store;
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    refused(&key, "e-3").await;
+}
+
+#[tokio::test]
+async fn the_events_of_a_source_ask_for_a_limited_number_of_pages_an_hour() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    sqlx::query(
+        "INSERT INTO source_events (tenant, store_id, source_id, event_id, digest, key_id, pages)
+         VALUES ($1, $2, $3, 'earlier', '', $1, $4)",
+    )
+    .bind(tenant())
+    .bind(leaf())
+    .bind(SOURCE)
+    .bind(i32::try_from(EVENT_MAX_PAGES_PER_HOUR).unwrap() - 1)
+    .execute(&e.db.pool)
+    .await
+    .unwrap();
+    let two = changed("e-1", &["/a", "/"]);
+    let (s, v) = e.event(&key, &two).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], "busy", "{v}");
+    let (s, v) = e.event(&key, &changed("e-2", &["/a"])).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    e.sql("UPDATE source_events SET received_at = now() - interval '61 minutes'")
+        .await;
+    assert_eq!(e.event(&key, &two).await.0, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn the_jobs_of_old_events_go_but_for_those_that_hold_a_page() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    e.rewrite("/a", "The second text.");
+    let v = e.handled(&key, &changed("e-1", &["/a", "/b"])).await;
+    let job: Uuid = serde_json::from_value(v["job_id"].clone()).unwrap();
+    let sweep = || jobs::sweep_events(&e.db.pool, &e.ctx.storage);
+    let blobs = || e.storage.keys().len();
+    assert_eq!(sweep().await.unwrap(), 0);
+
+    e.sql("UPDATE source_events SET received_at = now() - interval '8 days'")
+        .await;
+    // /b did not change: its bundle is that of the crawl's job.
+    assert_eq!(sweep().await.unwrap(), 1);
+    assert_eq!(
+        e.delivered(job).await.into_keys().collect::<Vec<_>>(),
+        hub(&["/a"])
+    );
+    source_events::prune(&e.db.pool).await.unwrap();
+    assert_eq!(
+        e.event(&key, &changed("e-1", &["/a", "/b"])).await.0,
+        StatusCode::OK
+    );
+
+    // Another version of /a, and nobody needs the event any more: first the page's job, then its own.
+    e.rewrite("/a", "The third text.");
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let before = blobs();
+    assert_eq!(sweep().await.unwrap(), 1);
+    assert!(blobs() < before);
+    assert_eq!(sweep().await.unwrap(), 1);
+    // The two crawls, each with three pages.
+    assert_eq!(e.job_count().await, 8);
+    assert_eq!(source_events::prune(&e.db.pool).await.unwrap(), 1);
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b"]));
+}
+
+/// Switched off, the routes are not there and accepted events wait; everything else goes on.
+#[tokio::test]
+async fn source_events_can_be_switched_off() {
+    let e = env(star(&["/a"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let key = e.event_key(SOURCE).await;
+    let (_, v) = e.event(&key, &changed("e-1", &["/a"])).await;
+    let event: Uuid = serde_json::from_value(v["job_id"].clone()).unwrap();
+
+    let mut cfg = Config::clone(&e.ctx.cfg);
+    cfg.source_events = false;
+    let mut off = Ctx::with_pool(e.db.pool.clone(), cfg).unwrap();
+    off.source_fetch = e.ctx.source_fetch.clone();
+    let off = Arc::new(off);
+    let url = spawn(strata_ingest::api::router(off.clone())).await;
+    let keys = format!("{url}/api/sources/{SOURCE}/event-keys");
+    let events = format!("{url}/api/sources/{SOURCE}/events");
+    for r in [
+        e.http.get(&keys),
+        e.http.post(&keys).json(&json!({"store_id": leaf()})),
+        e.http.delete(format!("{keys}/{}", key.id)),
+        e.http.post(&events),
+    ] {
+        let unknown = r.try_clone().unwrap().send().await.unwrap();
+        assert_eq!(unknown.status().as_u16(), 401);
+        let r = r.bearer_auth(TOKEN).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
+    }
+
+    let crawl = e.accepted(&body).await;
+    let shutdown = CancellationToken::new();
+    let opts = WorkerOpts {
+        poll: Duration::from_millis(50),
+        ..WorkerOpts::default()
+    };
+    let h = tokio::spawn(run_workers_with(
+        off,
+        2,
+        shutdown.clone(),
+        opts,
+        default_runner(),
+    ));
+    assert_eq!(e.ended(crawl).await["status"], "completed");
+    Workers { shutdown, h }.stop().await;
+    assert_eq!(e.job(event).await["status"], "queued");
+    // On again, it goes on.
+    assert_eq!(e.run_to_end(event).await["status"], "completed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// approved removals
+
+impl Env {
+    async fn approve(&self, run: Uuid, paths: &[&str]) -> (StatusCode, Value) {
+        let r = self
+            .http
+            .post(format!("{}/api/ingest/jobs/{run}/removals", self.url))
+            .bearer_auth(TOKEN)
+            .json(&json!({"item_keys": hub(paths)}))
+            .send()
+            .await
+            .unwrap();
+        let s = StatusCode::from_u16(r.status().as_u16()).unwrap();
+        (s, r.json().await.unwrap())
+    }
+
+    /// The list of `run`: `(item_key, reason)`.
+    async fn left_by(&self, run: Uuid) -> (Vec<(String, String)>, Value) {
+        let path = format!("/api/ingest/jobs/{run}/removals");
+        let (s, v) = self.call(reqwest::Method::GET, &path).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let text = |p: &Value, k: &str| p[k].as_str().unwrap().to_string();
+        let pages = v["pages"].as_array().unwrap().iter();
+        let pages = pages.map(|p| (text(p, "item_key"), text(p, "reason")));
+        (pages.collect(), v)
+    }
+
+    /// A crawl that no longer finds /1, /2 and /3, and is held.
+    async fn held_run(&self) -> (Value, Uuid) {
+        let body = crawl_body(json!({"url": page("/")}));
+        self.sync(&body).await;
+        self.relink("/", &["/4"]);
+        let (run, view) = self.sync(&body).await;
+        assert_eq!(view["meta"]["held"]["to_remove"], 3, "{view}");
+        (body, run)
+    }
+}
+
+#[tokio::test]
+async fn a_caller_approves_the_removal_of_the_pages_it_names() {
+    let e = env(star(&FOUR), 1).await;
+    let (body, run) = e.held_run().await;
+    let (left, v) = e.left_by(run).await;
+    let held = |paths: &[&str]| -> Vec<(String, String)> {
+        paths.iter().map(|p| (page(p), "held".into())).collect()
+    };
+    assert_eq!(left, held(&["/1", "/2", "/3"]));
+    assert_eq!(
+        (&v["newer_run"], &v["total"], &v["next"]),
+        (&json!(false), &json!(3), &Value::Null)
+    );
+    assert_eq!(v["pages"][0]["title"], format!("Title of {}", page("/1")));
+
+    // The caller has removed /2 from strata itself; it goes here as well.
+    let item = (SOURCE.to_string(), page("/2"));
+    assert!(e.held.items.lock().unwrap().remove(&item).is_some());
+    let (s, v) = e.approve(run, &["/1", "/2"]).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(
+        v,
+        json!({"job_id": run, "status": "running", "to_remove": 2})
+    );
+    // One at a time.
+    let (s, v) = e.approve(run, &["/3"]).await;
+    assert_eq!(
+        (s, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("conflict"))
+    );
+    let view = e.run_to_end(run).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert_eq!(e.held().await, hub(&["/", "/3", "/4"]));
+    assert_eq!(e.left_by(run).await.0, held(&["/3"]));
+
+    // The next run no longer counts them, and is not held for what is left.
+    let (_, view) = e.sync(&body).await;
+    assert!(view["meta"].get("held").is_none(), "{view}");
+    assert_eq!(e.held().await, hub(&["/", "/4"]));
+}
+
+#[tokio::test]
+async fn an_approval_names_only_pages_that_the_newest_run_left() {
+    let e = env(star(&FOUR), 1).await;
+    let (body, run) = e.held_run().await;
+    // /4 was found; nothing is removed, not even the page that is held.
+    for paths in [&["/1", "/4"][..], &["/nowhere"]] {
+        let (s, v) = e.approve(run, paths).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["code"], "not_held", "{v}");
+    }
+    assert_eq!(e.approve(run, &[]).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(e.held().await.len(), 5);
+
+    // A newer run is waiting, then ended.
+    let mut newer = body.clone();
+    newer["source_run"] = json!("run-4");
+    let next = e.accepted(&newer).await;
+    for _ in 0..2 {
+        assert_eq!(e.left_by(run).await.1["newer_run"], true);
+        let (s, v) = e.approve(run, &["/1"]).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["code"], "newer_run", "{v}");
+        e.run_to_end(next).await;
+    }
+    // That one holds them as well.
+    assert_eq!(e.approve(next, &["/1"]).await.0, StatusCode::ACCEPTED);
+    e.run_to_end(next).await;
+    assert_eq!(e.held().await, hub(&["/", "/2", "/3", "/4"]));
+}
+
+/// A page that came back between the approval and its removal stays.
+#[tokio::test]
+async fn an_approved_page_that_was_delivered_meanwhile_stays() {
+    let e = env(star(&FOUR), 1).await;
+    let (_, run) = e.held_run().await;
+    assert_eq!(e.approve(run, &["/1", "/2"]).await.0, StatusCode::ACCEPTED);
+    sqlx::query("UPDATE source_items SET seen_at = now() WHERE item_key = $1")
+        .bind(page("/1"))
+        .execute(&e.db.pool)
+        .await
+        .unwrap();
+    e.run_to_end(run).await;
+    assert_eq!(e.held().await, hub(&["/", "/1", "/3", "/4"]));
+}
+
+#[tokio::test]
+async fn pages_of_an_old_crawl_are_removed_by_name() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    // Another walk of the source, which finds one page.
+    let (run, view) = e.sync(&crawl_body(json!({"url": page("/b")}))).await;
+    assert_eq!(view["meta"]["kept"]["other_walks"], 2, "{view}");
+    let other = |p: &str| (page(p), "other_walk".to_string());
+    assert_eq!(e.left_by(run).await.0, [other("/"), other("/a")]);
+    assert_eq!(e.approve(run, &["/a"]).await.0, StatusCode::ACCEPTED);
+    e.run_to_end(run).await;
+    assert_eq!(e.held().await, hub(&["/", "/b"]));
 }

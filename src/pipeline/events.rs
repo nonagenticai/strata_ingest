@@ -162,9 +162,13 @@ pub async fn discover(ctx: &Ctx, step: &ClaimedStep, parent: &Job) -> StepResult
     ))
 }
 
-/// Retract: removes the pages that are gone, once every child has ended.
+/// Retract: notes which pages are gone, for runs that read them before, and removes those the source
+/// has, once every child has ended.
 pub async fn retract(ctx: &Ctx, step: &ClaimedStep, parent: &Job) -> StepResult {
     let scope = scope(parent)?;
+    source_items::note_gone(&ctx.pool, scope, parent)
+        .await
+        .map_err(internal)?;
     let gone = source_items::gone_for_event(&ctx.pool, scope, parent)
         .await
         .map_err(internal)?;

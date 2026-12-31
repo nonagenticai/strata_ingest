@@ -857,7 +857,9 @@ impl Walk {
 }
 
 /// Fetches one sitemap document with the guarded fetcher; whether it is the one read before. For a
-/// source, what was read without a credential is kept, and asked for again only when it changed.
+/// source, what was read without a credential is kept, and asked for again only when it changed: a
+/// page hidden by a server that wrongly says it did not would be missed without a trace, so only a
+/// strong `ETag` is believed, and not for long (`SITEMAP_TRUST_DAYS`).
 async fn fetch_sitemap(
     ctx: &Ctx,
     parent: &Job,
@@ -883,10 +885,14 @@ async fn fetch_sitemap(
     match (fetched, held) {
         (Some(f), _) => {
             if let Some(s) = scope
-                && !f.validators.is_empty()
+                && let Some(etag) = f.etag
                 && f.body.len() <= SITEMAP_KEEP_BYTES
             {
-                source_sitemaps::put(&ctx.pool, s, url.as_str(), &f)
+                let known = fetch::Known {
+                    url: f.final_url,
+                    etag,
+                };
+                source_sitemaps::put(&ctx.pool, s, url.as_str(), &known, &f.body)
                     .await
                     .map_err(internal)?;
             }
@@ -1061,6 +1067,39 @@ mod tests {
         };
         assert_eq!(id(&["/a/", "/b/"], 5), id(&["/b/", "/a/"], 9));
         assert_ne!(id(&["/a/"], 5), id(&["/b/"], 5));
+    }
+
+    #[test]
+    fn a_sitemap_covers_its_own_host_inside_its_filters() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let covers = |include: &[&str], exclude: &[&str], u: &str| {
+            let cfg = SitemapConfig {
+                url: "https://a.example/sitemap.xml".into(),
+                include: v(include),
+                exclude: v(exclude),
+                ..sitemap_cfg(1)
+            };
+            Discovery::Sitemap(cfg).covers(&url::Url::parse(u).unwrap())
+        };
+        let (docs, old) = (&["/docs/"][..], &["/old/"][..]);
+        for (include, exclude, u, covered) in [
+            (&[][..], &[][..], "https://a.example/x", true),
+            // Another host, although a sitemap may list it.
+            (&[], &[], "https://b.example/x", false),
+            (&[], &[], "https://sub.a.example/x", false),
+            (docs, &[], "https://a.example/docs/x", true),
+            (docs, &[], "https://a.example/blog/x", false),
+            (&[], old, "https://a.example/docs/x", true),
+            (&[], old, "https://a.example/old/docs/x", false),
+            (docs, old, "https://a.example/old/docs/x", false),
+            (docs, &[], "https://b.example/docs/x", false),
+        ] {
+            assert_eq!(
+                covers(include, exclude, u),
+                covered,
+                "{include:?} {exclude:?} {u}"
+            );
+        }
     }
 
     #[test]

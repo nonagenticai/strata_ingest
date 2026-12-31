@@ -387,14 +387,24 @@ pub(crate) async fn settle_cancelling(tx: &mut PgConnection, job_id: Uuid) -> Re
     Ok(())
 }
 
+/// [`claim_next_of`] without source events.
+pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<ClaimedStep>> {
+    claim_next_of(pool, max_attempts, false).await
+}
+
 /// Claims a runnable step: pending, due, of a queued/running job, of a kind this binary knows (a
 /// newer one may have enqueued another during a rollout), and with every lower-stage step of its
 /// job completed or skipped (a Retract also waits for its job's children). Among those, one step of
 /// a source event at a time comes first; then a step of the job with the fewest running steps wins,
 /// then the oldest (`run_after`, `id`): jobs take turns instead of FIFO across all jobs. Leases it for `LEASE_S`, bumps `attempt`, and marks the
 /// job `running`. `None` when nothing is runnable. Expired leases are reaped first
-/// (see `reap_expired`); `max_attempts` is `Limits.max_attempts`.
-pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<ClaimedStep>> {
+/// (see `reap_expired`); `max_attempts` is `Limits.max_attempts`. Without `events`
+/// (`Config::source_events`) the steps of source events wait.
+pub async fn claim_next_of(
+    pool: &PgPool,
+    max_attempts: i32,
+    events: bool,
+) -> Result<Option<ClaimedStep>> {
     reap_expired(pool, max_attempts).await?;
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
@@ -408,9 +418,11 @@ pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<Claim
              AND (s.kind <> 'retract' OR NOT EXISTS (
                    SELECT 1 FROM ingest_jobs c WHERE c.parent_job_id = s.job_id
                      AND c.status IN ('queued','running','cancelling')))
+             AND ($3 OR (j.source->>'kind' = 'events' OR j.source ? 'event') IS NOT TRUE)
            -- A page its origin announced does not wait behind a whole crawl, but such steps jump the
            -- queue one at a time, so that events cannot starve the rest either.
-           ORDER BY ((j.source->>'kind' = 'events' OR j.source ? 'event') AND NOT EXISTS (
+           ORDER BY ($3 AND (j.source->>'kind' = 'events' OR j.source ? 'event') IS TRUE
+                     AND NOT EXISTS (
                       SELECT 1 FROM ingest_steps r JOIN ingest_jobs e ON e.id = r.job_id
                       WHERE r.status = 'running'
                         AND (e.source->>'kind' = 'events' OR e.source ? 'event'))) DESC,
@@ -430,6 +442,7 @@ pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<Claim
     )
     .bind(LEASE_S as f64)
     .bind(StepKind::ALL.map(StepKind::as_str).to_vec())
+    .bind(events)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
@@ -455,6 +468,17 @@ pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<Claim
     .await?;
     tx.commit().await?;
     Ok(Some(step))
+}
+
+/// The input of the job's first step of `kind`.
+pub async fn first_input(pool: &PgPool, job: Uuid, kind: StepKind) -> Result<Option<Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT input FROM ingest_steps WHERE job_id = $1 AND kind = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(job)
+    .bind(kind.as_str())
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Extends the lease of a step this worker still holds by `LEASE_S`. `LeaseLost` when the claim

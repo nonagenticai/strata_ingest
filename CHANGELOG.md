@@ -12,11 +12,13 @@ All notable changes to this project are documented here. The format follows
 - A page a run does not find and does not claim (another crawl's, a url job's, one delivered before this version) is asked for directly, at most once in 7 days, when it was last read without a credential: 404 or 410 removes it, anything else keeps it. After a change of URL, filters or depth the old pages therefore stay while they answer; `meta.kept` counts them.
 - A crawl or sitemap with a `source_id` whose pages all completed without a document fails with `no_documents`.
 - `auth.marker`: a text that signed-in pages contain; a page without it is refused.
-- Source events: `POST /api/sources/{id}/events`, signed with a key of the source (`/api/sources/{id}/event-keys`), names pages that changed or went; only those are read, ahead of any backlog.
-- Sitemaps of a source are asked for with `If-None-Match` / `If-Modified-Since`; a 304 answer uses the copy kept from the last run.
+- Source events, off unless `STRATA_INGEST_SOURCE_EVENTS=true`: `POST /api/sources/{id}/events`, signed with a key of the source (`/api/sources/{id}/event-keys`), names pages that changed or went; only those are read, ahead of any backlog.
+- `GET` and `POST /api/ingest/jobs/{id}/removals`: the pages the newest crawl or sitemap of a source held or kept, and the approval to remove some of them by name.
+- Sitemaps of a source that come with a strong `ETag` are asked for with `If-None-Match`; a 304 answer uses the copy kept from the last full read, at most 7 days old.
 
 ### Changed
 - Upgrading needs every old replica stopped before the first new one starts (strategy `Recreate`): an old one cannot claim steps while a `retract` step waits. From this version on, steps of an unknown kind are left alone.
+- After migration `0013` an image without it no longer starts (`migration 13 was previously applied but is missing`), so going back needs a restored database. An old replica that is still running must be stopped as well: it would claim the steps of source events and fail their jobs. The migration waits at most 5 s for each table lock and is tried again during startup.
 - The parent's `document_ids` hold the documents of all known pages its children did not deliver, after every run.
 
 ### Fixed

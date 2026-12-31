@@ -8,6 +8,8 @@
 //!   `X-Strata-Signature: v1=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>`. The key decides
 //!   tenant, store and source, so an event reaches nothing else. The same event sent again starts
 //!   nothing and answers how far it is.
+//!
+//! All of it is off unless `STRATA_INGEST_SOURCE_EVENTS` is `true` (`Config::source_events`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -194,6 +196,24 @@ async fn signed_by(
         return Err(IngestError::EventExpired(EVENT_MAX_SKEW_S));
     }
     Ok((id, key))
+}
+
+/// Ends the keys of a store or source that strata no longer has: nobody tells this service of such a
+/// removal, and an old key must not fill the source again. A source without pages here is new.
+async fn still_there(ctx: &Ctx, s: Scope<'_>) -> Result<()> {
+    let ended = match ctx
+        .strata
+        .holds_source(s.tenant, s.store_id, s.source_id)
+        .await?
+    {
+        Some(true) => return Ok(()),
+        Some(false) if !source_items::any(&ctx.pool, s).await? => return Ok(()),
+        Some(false) => Some(s.source_id),
+        None => None,
+    };
+    let keys = source_events::end_keys(&ctx.pool, s.tenant, s.store_id, ended).await?;
+    tracing::info!(store = %s.store_id, source = %s.source_id, keys, "event keys of a removed source ended");
+    Err(IngestError::Unauthorized)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -401,6 +421,7 @@ pub async fn receive(
     if let Some(seen) = source_events::seen(&ctx.pool, scope, event_id).await? {
         return again(ctx, scope, event_id, &digest, &seen).await;
     }
+    still_there(ctx, scope).await?;
     let named = named(&event.changed, &event.removed);
     let (items, refused) = in_scope(ctx, scope, named).await?;
     if items.is_empty() {
@@ -416,6 +437,7 @@ pub async fn receive(
         Some((kind, marker, stored)) => (Some(kind), marker, Some(stored)),
         None => (None, None, None),
     };
+    let pages = i32::try_from(items.len()).unwrap_or(i32::MAX);
     let source = EventSource {
         kind: KIND.into(),
         event_id: event_id.into(),
@@ -428,6 +450,7 @@ pub async fn receive(
         event_id,
         digest: &digest,
         key_id,
+        pages,
         job_id,
         job: NewJob {
             tenant: key.tenant,

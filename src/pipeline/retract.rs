@@ -17,21 +17,25 @@
 //!   strata answers the same for a document that is already gone.
 //! - Each page is checked again, under a lock that its delivery respects, right before its removal:
 //!   one that another run delivered or found meanwhile stays.
+//! - A caller can approve the removal of pages that the source's newest run held or kept
+//!   (`api::removals`): a further step of that run removes those of them that are still held or kept.
 //! - The parent has the documents of all known pages its children did not deliver in its
 //!   `document_ids`, so a caller that deletes what a run did not name deletes none of them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::Ctx;
 use super::events;
 use super::steps::StepResult;
 use crate::db::jobs::{self, Job};
-use crate::db::source_items::{self, Scope};
+use crate::db::source_items::{self, Outstanding, Scope};
 use crate::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
 use crate::limits::REMOVAL_ALWAYS_ALLOWED;
@@ -42,6 +46,14 @@ const MAX_FAILURES_IN_A_ROW: usize = 3;
 
 /// The parent's `meta` key of a run that may remove any number of pages.
 pub const ACCEPT_REMOVALS_META: &str = "accept_removals";
+
+/// The input of a step that removes pages a caller approved: their item keys.
+pub const APPROVED_INPUT: &str = "approved";
+
+/// The key of such a step: a job may get several.
+pub fn approval_key() -> String {
+    format!("{APPROVED_INPUT}-{}", Uuid::now_v7())
+}
 
 /// How Discover's walk ended: the step's input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +85,9 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     if parent.source["kind"] == events::KIND {
         return events::retract(ctx, step, &parent).await;
     }
+    if let Some(approved) = step.input.get(APPROVED_INPUT) {
+        return remove_approved(ctx, step, &parent, approved).await;
+    }
     let end = WalkEnd::deserialize(&step.input).map_err(|e| {
         err(
             ErrorClass::InvalidRequest,
@@ -83,9 +98,6 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let Some(scope) = Scope::of(&parent) else {
         return Ok((StepOutput::default(), vec![]));
     };
-    let gone = source_items::gone_children(&ctx.pool, &parent)
-        .await
-        .map_err(internal)?;
     if source_items::delivered_nothing(&ctx.pool, &parent)
         .await
         .map_err(internal)?
@@ -96,9 +108,11 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             "the pages found produced no document; nothing is removed".into(),
         ));
     }
-    // A page gone for the walk that its child did read: its links were never followed.
-    let complete = end.complete && end.gone.iter().all(|u| gone.all.contains(u));
-    let known = source_items::known(&ctx.pool, scope, &parent, &end, &gone, complete)
+    let Judged {
+        known,
+        gone,
+        complete,
+    } = judge(&ctx.pool, scope, &parent, &end)
         .await
         .map_err(internal)?;
     let mut remove: Vec<&str> = known
@@ -167,6 +181,89 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             ..StepOutput::default()
         },
         vec![],
+    ))
+}
+
+/// What a walk says about the pages known before it.
+struct Judged {
+    known: Vec<source_items::Known>,
+    gone: source_items::Gone,
+    complete: bool,
+}
+
+async fn judge(
+    pool: &PgPool,
+    scope: Scope<'_>,
+    parent: &Job,
+    end: &WalkEnd,
+) -> crate::Result<Judged> {
+    let gone = source_items::gone_children(pool, parent).await?;
+    // A page gone for the walk that its child did read: its links were never followed.
+    let complete = end.complete && end.gone.iter().all(|u| gone.all.contains(u));
+    let known = source_items::known(pool, scope, parent, end, &gone, complete).await?;
+    Ok(Judged {
+        known,
+        gone,
+        complete,
+    })
+}
+
+/// The pages that the ended run `parent` held or kept and that nobody delivered or removed since.
+pub async fn outstanding(pool: &PgPool, parent: &Job) -> crate::Result<Vec<Outstanding>> {
+    let Some(scope) = Scope::of(parent) else {
+        return Ok(vec![]);
+    };
+    let Some(end) = steps::first_input(pool, parent.id, StepKind::Retract).await? else {
+        return Ok(vec![]);
+    };
+    let end = WalkEnd::deserialize(&end)
+        .map_err(|e| IngestError::InvalidInput(format!("stored walk: {e}")))?;
+    let known = judge(pool, scope, parent, &end).await?.known;
+    let held: Vec<String> = known
+        .into_iter()
+        .filter(|k| k.remove)
+        .map(|k| k.item_key)
+        .collect();
+    source_items::outstanding(pool, scope, parent, &end.walk, &held).await
+}
+
+/// Removes the pages a caller approved, as far as they are still held or kept.
+async fn remove_approved(
+    ctx: &Ctx,
+    step: &ClaimedStep,
+    parent: &Job,
+    approved: &Value,
+) -> StepResult {
+    let Some(scope) = Scope::of(parent) else {
+        return Ok((StepOutput::default(), vec![]));
+    };
+    let approved = Vec::<String>::deserialize(approved).map_err(|e| {
+        err(
+            ErrorClass::InvalidRequest,
+            "invalid_step_input",
+            e.to_string(),
+        )
+    })?;
+    let here = outstanding(&ctx.pool, parent).await.map_err(internal)?;
+    let here: HashSet<&str> = here.iter().map(|o| o.item_key.as_str()).collect();
+    let mut remove: Vec<&str> = approved
+        .iter()
+        .map(String::as_str)
+        .filter(|k| here.contains(k))
+        .collect();
+    let r = remove_pages(ctx, step, parent, scope, &mut remove, Removal::Walk).await?;
+    let mut output = json!({ "approved": approved.len(), "removed": r.removed });
+    let mut next = vec![];
+    if r.unfinished {
+        output["unfinished"] = json!(true);
+        next.push((StepKind::Retract, approval_key(), step.input.clone()));
+    }
+    Ok((
+        StepOutput {
+            output,
+            ..StepOutput::default()
+        },
+        next,
     ))
 }
 

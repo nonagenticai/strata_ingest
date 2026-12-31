@@ -48,6 +48,15 @@ pub enum IngestError {
     /// An event names no page of its source: 422 `out_of_scope`.
     #[error("out of scope: {0}")]
     OutOfScope(String),
+    /// An approval of removals for a run that is not the source's last word: 409 `newer_run`.
+    #[error(
+        "the source has a newer run, or one that has not ended; approve the pages that the newest \
+         finished run holds or keeps"
+    )]
+    NewerRun,
+    /// An approval names pages the run does not hold or keep: 409 `not_held`. Nothing was removed.
+    #[error("not held: {0}")]
+    NotHeld(String),
     #[error("conflict: {0}")]
     Conflict(String),
     /// The store is in a published platform pack's subtree, which strata freezes (strata_rag
@@ -119,6 +128,8 @@ impl IngestError {
             IngestError::EventExpired(_) => "event_expired",
             IngestError::CredentialRequired(_) => "credential_required",
             IngestError::OutOfScope(_) => "out_of_scope",
+            IngestError::NewerRun => "newer_run",
+            IngestError::NotHeld(_) => "not_held",
             IngestError::Conflict(_) => "conflict",
             IngestError::PackPublished(_) => "pack_published",
             IngestError::TargetNotEmpty(_) => "target_not_empty",
@@ -156,6 +167,8 @@ impl IngestError {
             | IngestError::PackPublished(_)
             | IngestError::TargetNotEmpty(_)
             | IngestError::ChildOfParentJob { .. }
+            | IngestError::NewerRun
+            | IngestError::NotHeld(_)
             | IngestError::LeaseLost { .. } => 409,
             IngestError::Upstream { .. } => 502,
             IngestError::Busy { .. }

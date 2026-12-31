@@ -382,6 +382,10 @@ pub struct Config {
     /// `STRATA_INGEST_LICENSE_INTROSPECT_URL` (+ `STRATA_INGEST_LICENSE_APP_KEYS`): a bearer that
     /// matches no static token is introspected as a licence token. `None`: static tokens only.
     pub licence: Option<LicenceCfg>,
+    /// `STRATA_INGEST_SOURCE_EVENTS` (default `false`): the routes of source events and the work on
+    /// them (`api::source_events`). Off until an event can be checked against the tenant's licence:
+    /// it carries no bearer token to check.
+    pub source_events: bool,
 }
 
 /// Default `STRATA_INGEST_LICENSE_APP_KEYS`: the licences service's app key for this service.
@@ -673,6 +677,7 @@ impl Config {
             },
             metering: crate::metering::MeteringCfg::from_map(env)?,
             licence: LicenceCfg::from_map(env)?,
+            source_events: parse(env, "STRATA_INGEST_SOURCE_EVENTS", false)?,
         };
         if cfg.workers == 0 {
             return Err(config_err("STRATA_INGEST_WORKERS must be >= 1".to_string()));

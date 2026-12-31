@@ -14,7 +14,7 @@ use crate::db::source_credentials::{self, Stored};
 use crate::db::source_items::Scope;
 use crate::db::steps::{self, ClaimedStep, StepKind};
 use crate::error::{IngestError, Result};
-use crate::limits::MAX_CHILD_IDS;
+use crate::limits::{EVENT_REPLAY_DAYS, MAX_CHILD_IDS};
 
 /// `list` returns at most this many jobs, whatever the caller asks for.
 pub const MAX_LIST_LIMIT: i64 = 200;
@@ -318,12 +318,15 @@ pub async fn walks(pool: &PgPool, s: Scope<'_>) -> Result<Vec<Value>> {
     .await?)
 }
 
-/// The run the source's documents belong to now: that of its newest job that has one.
+/// The run the source's documents belong to now: that of its newest job that has one and did not
+/// fail. The caller never took over the result of a failed or cancelled run. One that has not ended
+/// counts: when it completes, the caller may delete the documents of all earlier runs.
 pub async fn latest_run(pool: &PgPool, s: Scope<'_>) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "SELECT meta->>'source_run' FROM ingest_jobs
          WHERE tenant = $1 AND store_id = $2 AND meta->>'source_id' = $3
-           AND meta ? 'source_run' AND NOT source ? 'event'
+           AND meta ? 'source_run' AND parent_job_id IS NULL
+           AND status IN ('queued','running','completed')
          ORDER BY created_at DESC LIMIT 1",
     )
     .bind(s.tenant)
@@ -331,6 +334,56 @@ pub async fn latest_run(pool: &PgPool, s: Scope<'_>) -> Result<Option<String>> {
     .bind(s.source_id)
     .fetch_optional(pool)
     .await?)
+}
+
+/// Whether crawl or sitemap job `run` is not its source's last word: a newer crawl or sitemap
+/// exists, whatever became of it, or an older one has not ended. Ended jobs with the same
+/// `source_run` are the same run.
+pub async fn newer_run<'e>(db: impl sqlx::PgExecutor<'e>, run: &Job) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM ingest_jobs
+           WHERE tenant = $1 AND store_id = $2 AND meta->>'source_id' = $3 AND id <> $4
+             AND source->>'kind' IN ('crawl','sitemap')
+             AND (status IN ('queued','running','cancelling')
+                  OR (created_at >= $5 AND (meta->>'source_run' = $6) IS NOT TRUE)))",
+    )
+    .bind(run.tenant)
+    .bind(run.store_id)
+    .bind(run.meta.get("source_id").and_then(Value::as_str))
+    .bind(run.id)
+    .bind(run.created_at)
+    .bind(run.meta.get("source_run").and_then(Value::as_str))
+    .fetch_one(db)
+    .await?)
+}
+
+/// Has the completed crawl or sitemap job `run` remove `item_keys`, in a Retract step of its own.
+/// `Conflict` when it is not `completed` (any more), `NewerRun` when it is not the newest.
+pub async fn approve_removals(
+    pool: &PgPool,
+    run: &Job,
+    item_keys: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let status = lock_job(&mut tx, run.tenant, run.id).await?;
+    if status != "completed" {
+        return Err(IngestError::Conflict(format!(
+            "job is {status}; only a completed one takes an approval"
+        )));
+    }
+    if newer_run(&mut *tx, run).await? {
+        return Err(IngestError::NewerRun);
+    }
+    let input = serde_json::json!({ (crate::pipeline::retract::APPROVED_INPUT): item_keys });
+    let key = crate::pipeline::retract::approval_key();
+    steps::enqueue(&mut tx, run.id, StepKind::Retract, &key, input).await?;
+    sqlx::query("UPDATE ingest_jobs SET status = 'running', updated_at = now() WHERE id = $1")
+        .bind(run.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Creates url children of the step's job (`parent`), in one transaction fenced on the claim
@@ -1147,7 +1200,7 @@ pub async fn delete(
 /// Phase 1 of [`delete`]: lock, validate, mark `deleting`, collect the blob keys. Once this
 /// returns, the job is `deleting` until [`finish_delete`] (or the sweeper) removes it.
 pub async fn begin_delete(pool: &PgPool, tenant: Uuid, id: Uuid) -> Result<DeletePlan> {
-    mark_deleting(pool, tenant, id).await
+    mark_deleting(pool, tenant, id, false).await
 }
 
 /// Phases 2 and 3 of [`delete`] for a `plan` from [`begin_delete`].
@@ -1237,8 +1290,59 @@ pub async fn sweep_deleting(
     Ok(done)
 }
 
-/// Phase 1 of [`delete`]: lock, validate, mark `deleting`, collect the blob keys.
-async fn mark_deleting(pool: &PgPool, tenant: Uuid, id: Uuid) -> Result<DeletePlan> {
+/// Most jobs of old events one [`sweep_events`] pass deletes.
+const EVENT_SWEEP_BATCH: i64 = 200;
+
+/// Deletes the jobs of events accepted more than `EVENT_REPLAY_DAYS` ago, with their blobs: nobody
+/// asked for these jobs one by one, so nobody deletes them. The job that holds the current version
+/// of a page stays until another version is delivered; an event's own job goes after its pages'.
+/// Safe with several pods, as [`delete`] is. Returns how many jobs this pass deleted.
+pub async fn sweep_events(
+    pool: &PgPool,
+    storage: &crate::infra::storage::StorageClient,
+) -> Result<u64> {
+    let old: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT c.id, c.tenant FROM source_events e
+         JOIN ingest_jobs p ON p.id = e.job_id
+         CROSS JOIN LATERAL (
+           SELECT id, tenant, status, deleting_since FROM ingest_jobs WHERE parent_job_id = p.id
+           UNION ALL
+           SELECT p.id, p.tenant, p.status, p.deleting_since
+           WHERE NOT EXISTS (SELECT 1 FROM ingest_jobs x WHERE x.parent_job_id = p.id)) c
+         WHERE e.received_at < now() - make_interval(days => $1)
+           AND p.status IN ('completed','failed','rejected','cancelled')
+           AND (c.status IN ('completed','failed','rejected','cancelled')
+                OR (c.status = 'deleting'
+                    AND c.deleting_since < now() - make_interval(secs => $2)))
+           AND NOT EXISTS (SELECT 1 FROM source_items i WHERE i.job_id = c.id)
+         ORDER BY e.received_at LIMIT $3",
+    )
+    .bind(EVENT_REPLAY_DAYS)
+    .bind(DELETING_STALE_AFTER.as_secs_f64())
+    .bind(EVENT_SWEEP_BATCH)
+    .fetch_all(pool)
+    .await?;
+    let mut done = 0;
+    for (id, tenant) in old {
+        let deleted = async {
+            let plan = mark_deleting(pool, tenant, id, true).await?;
+            finish_delete(pool, storage, tenant, id, plan).await
+        };
+        match deleted.await {
+            Ok(_) => done += 1,
+            // Somebody deleted it first.
+            Err(IngestError::NotFound) => {}
+            Err(e) => {
+                tracing::warn!(job = %id, error = %e, "the job of an old event was not deleted");
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Phase 1 of [`delete`]: lock, validate, mark `deleting`, collect the blob keys. `child`: also a
+/// job that has a parent.
+async fn mark_deleting(pool: &PgPool, tenant: Uuid, id: Uuid, child: bool) -> Result<DeletePlan> {
     let mut tx = pool.begin().await?;
     let status = lock_job(&mut tx, tenant, id).await?;
     // A crawl / sitemap child goes only with its parent: deleting it alone would drop it from
@@ -1248,7 +1352,7 @@ async fn mark_deleting(pool: &PgPool, tenant: Uuid, id: Uuid) -> Result<DeletePl
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
-    if let Some(parent_job_id) = parent {
+    if let Some(parent_job_id) = parent.filter(|_| !child) {
         return Err(IngestError::ChildOfParentJob { parent_job_id });
     }
     match status.as_str() {

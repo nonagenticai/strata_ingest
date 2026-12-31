@@ -30,7 +30,7 @@ pub(super) fn bad(msg: impl Into<String>) -> IngestError {
     IngestError::BadRequest(msg.into())
 }
 
-fn path_id(p: std::result::Result<Path<Uuid>, PathRejection>) -> Result<Uuid> {
+pub(super) fn path_id(p: std::result::Result<Path<Uuid>, PathRejection>) -> Result<Uuid> {
     p.map(|Path(id)| id)
         .map_err(|e| bad(format!("invalid id in path: {}", e.body_text())))
 }

@@ -11,7 +11,10 @@ use crate::db::jobs::{self, NewJob};
 use crate::db::source_credentials::Stored;
 use crate::db::source_items::Scope;
 use crate::error::{IngestError, Result};
-use crate::limits::{EVENT_MAX_KEYS, EVENT_MAX_OPEN, EVENT_REMOVALS_HOURS, EVENT_REPLAY_DAYS};
+use crate::limits::{
+    EVENT_MAX_KEYS, EVENT_MAX_OPEN, EVENT_MAX_PAGES_PER_HOUR, EVENT_REMOVALS_HOURS,
+    EVENT_REPLAY_DAYS, REMOVAL_NOTE_DAYS, SITEMAP_TRUST_DAYS,
+};
 use crate::pipeline::retract::too_many;
 use crate::providers::crypto::Sealed;
 
@@ -109,6 +112,25 @@ pub async fn delete_key(pool: &PgPool, tenant: Uuid, source_id: &str, id: Uuid) 
     Ok(n > 0)
 }
 
+/// Deletes all keys of a source, or, without `source_id`, of the whole store. Returns how many.
+pub async fn end_keys(
+    pool: &PgPool,
+    tenant: Uuid,
+    store_id: Uuid,
+    source_id: Option<&str>,
+) -> Result<u64> {
+    Ok(sqlx::query(
+        "DELETE FROM source_event_keys
+         WHERE tenant = $1 AND store_id = $2 AND ($3::text IS NULL OR source_id = $3)",
+    )
+    .bind(tenant)
+    .bind(store_id)
+    .bind(source_id)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 pub async fn key(pool: &PgPool, id: Uuid) -> Result<Option<Key>> {
     let row = sqlx::query(
         "SELECT tenant, store_id, source_id, ciphertext, nonce
@@ -161,6 +183,8 @@ pub struct NewEvent<'a> {
     pub event_id: &'a str,
     pub digest: &'a [u8],
     pub key_id: Uuid,
+    /// How many pages it asks for.
+    pub pages: i32,
     pub job_id: Uuid,
     pub job: NewJob,
     pub meta: Value,
@@ -168,7 +192,8 @@ pub struct NewEvent<'a> {
 }
 
 /// Remembers the event and creates its job in one transaction. `Some`: the event was accepted
-/// meanwhile, and nothing is created. `Busy` when too many events of the source are still open.
+/// meanwhile, and nothing is created. `Busy` when too many events of the source are still open, or
+/// its events asked for too many pages within the last hour.
 pub async fn accept(pool: &PgPool, s: Scope<'_>, e: &NewEvent<'_>) -> Result<Option<Seen>> {
     let mut tx = pool.begin().await?;
     lock_source(&mut tx, s).await?;
@@ -191,23 +216,31 @@ pub async fn accept(pool: &PgPool, s: Scope<'_>, e: &NewEvent<'_>) -> Result<Opt
             retry_after_s: 30,
         });
     }
-    sqlx::query(
-        "DELETE FROM source_events
+    let lately: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(pages), 0) FROM source_events
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3
-           AND received_at < now() - make_interval(days => $4)",
+           AND received_at > now() - interval '1 hour'",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
-    .bind(EVENT_REPLAY_DAYS)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
+    if lately + i64::from(e.pages) > EVENT_MAX_PAGES_PER_HOUR {
+        return Err(IngestError::Busy {
+            message: format!(
+                "events of this source asked for {lately} pages within the last hour, and at most \
+                 {EVENT_MAX_PAGES_PER_HOUR} are read; a crawl or sitemap reads more"
+            ),
+            retry_after_s: 300,
+        });
+    }
     let credential = e.credential.as_ref();
     jobs::create_discovery_in(&mut tx, e.job_id, &e.job, &e.meta, credential).await?;
     sqlx::query(
         "INSERT INTO source_events
-           (tenant, store_id, source_id, event_id, digest, key_id, job_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+           (tenant, store_id, source_id, event_id, digest, key_id, job_id, pages)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(s.tenant)
     .bind(s.store_id)
@@ -216,10 +249,39 @@ pub async fn accept(pool: &PgPool, s: Scope<'_>, e: &NewEvent<'_>) -> Result<Opt
     .bind(e.digest)
     .bind(e.key_id)
     .bind(e.job_id)
+    .bind(e.pages)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(None)
+}
+
+/// Forgets what is too old to matter: events whose jobs are gone (`jobs::sweep_events`), notes of
+/// pages that went, and sitemaps that would be read in full anyway. Returns how many rows went.
+pub async fn prune(pool: &PgPool) -> Result<u64> {
+    let mut gone = 0;
+    for (sql, days) in [
+        (
+            "DELETE FROM source_events
+             WHERE received_at < now() - make_interval(days => $1) AND job_id IS NULL",
+            EVENT_REPLAY_DAYS,
+        ),
+        (
+            "DELETE FROM source_removals WHERE observed_at < now() - make_interval(days => $1)",
+            REMOVAL_NOTE_DAYS,
+        ),
+        (
+            "DELETE FROM source_sitemaps WHERE read_at < now() - make_interval(days => $1)",
+            SITEMAP_TRUST_DAYS,
+        ),
+    ] {
+        gone += sqlx::query(sql)
+            .bind(days)
+            .execute(pool)
+            .await?
+            .rows_affected();
+    }
+    Ok(gone)
 }
 
 /// What the removal guard weighed.
@@ -232,8 +294,9 @@ pub struct Weighed {
 
 /// Whether event job `job` may remove `remove` pages. Unlike a walk, an event sees only the pages
 /// it names, so the share is taken of all known pages of the source, and the removals of all recent
-/// events count together: a source must not be emptied in small steps. What is allowed is noted;
-/// asking again for the same job counts once.
+/// events count together: a source must not be emptied in small steps. Pages that only events brought
+/// do not count among the known ones: an origin could announce new pages to have more old ones
+/// removed. What is allowed is noted; asking again for the same job counts once.
 pub async fn weigh_removals(
     pool: &PgPool,
     s: Scope<'_>,
@@ -248,7 +311,7 @@ pub async fn weigh_removals(
         "SELECT coalesce(sum(removals) FILTER (WHERE job_id IS DISTINCT FROM $4), 0),
                 coalesce(sum(removals) FILTER (WHERE job_id = $4), 0),
                 (SELECT count(*) FROM source_items
-                 WHERE tenant = $1 AND store_id = $2 AND source_id = $3)
+                 WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND NOT by_event)
          FROM source_events
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3
            AND (job_id = $4 OR received_at > now() - make_interval(hours => $5))",

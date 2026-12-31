@@ -244,6 +244,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                     job_id: job.id,
                     fetched_at,
                     signed_in: Some(auth.is_some()),
+                    by_event: event,
                 })
             };
             if let (Some(scope), Some(lastmod), None) = (scope, &lastmod, &prefetched)
@@ -260,6 +261,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                     job_id: job.id,
                     fetched_at: item.fetched_at,
                     signed_in: item.signed_in,
+                    by_event: event,
                 };
                 if let Some(out) = redeliver(ctx, step, &job, &item, same, "lastmod").await? {
                     return Ok(out);
@@ -2606,20 +2608,23 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let knowledge = knowledge.or_else(|| job.meta.get(crate::reingest::KNOWLEDGE_META).cloned());
     // The caller's topic_keys / supersedes / provenance (job `meta`); a copy's own win.
     let knowledge = crate::doc_fields::with_job_fields(&job.meta, knowledge);
-    // A page of an event joins the source's current run: a caller that deletes the documents of
-    // earlier runs must not delete it.
+    // A page of an event joins the source's current run, and never the one its options come from: a
+    // caller that deletes the documents of all other runs must not delete it.
     let scope = Scope::of(&job);
-    let current_run = match scope.filter(|_| job.source["event"] == true) {
+    let job_run = match scope.filter(|_| job.source["event"] == true) {
         Some(scope) => jobs::latest_run(&ctx.pool, scope).await.map_err(internal)?,
-        None => None,
+        None => job
+            .meta
+            .get("source_run")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     };
     // A copy keeps its source document's run (`knowledge.source_run`), else the job's.
     let source_run = knowledge
         .as_ref()
         .and_then(|k| k.get("source_run"))
         .and_then(Value::as_str)
-        .or(current_run.as_deref())
-        .or_else(|| job.meta.get("source_run").and_then(Value::as_str));
+        .or(job_run.as_deref());
     // The page of a url job (`compare`), else a record's own key, else a copied document's.
     let page: Option<Pending> = job
         .meta

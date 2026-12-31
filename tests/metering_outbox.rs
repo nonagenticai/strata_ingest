@@ -691,6 +691,7 @@ fn serve_config(db: &TestDb, metering: Option<MeteringCfg>) -> Config {
         database_url: db.url.clone(),
         bind: "127.0.0.1:0".parse().unwrap(),
         licence: None,
+        source_events: false,
         tokens: vec![(tenant(), Secret::new("api-token"))],
         storage_url: UNUSED_URL.to_string(),
         storage_bucket: STORAGE_BUCKET.to_string(),

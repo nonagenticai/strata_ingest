@@ -17,10 +17,8 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE,
-    IF_NONE_MATCH, LAST_MODIFIED, LOCATION,
+    ACCEPT, AUTHORIZATION, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION,
 };
-use serde::{Deserialize, Serialize};
 
 use super::SourceError;
 use crate::config::Secret;
@@ -90,42 +88,27 @@ pub struct Fetched {
     pub content_type: Option<String>,
     /// The address that answered, after redirects.
     pub final_url: String,
-    pub validators: Validators,
-}
-
-/// What an answer can be recognised by later: its `ETag` and `Last-Modified`, as sent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Validators {
+    /// Only a strong one.
     pub etag: Option<String>,
-    pub last_modified: Option<String>,
 }
 
-/// Longest validator kept.
-const MAX_VALIDATOR_BYTES: usize = 1024;
+/// Longest `ETag` kept.
+const MAX_ETAG_BYTES: usize = 1024;
 
-impl Validators {
-    fn of(headers: &HeaderMap) -> Self {
-        let get = |name: HeaderName| {
-            let v = headers.get(name)?.to_str().ok()?;
-            (!v.is_empty() && v.len() <= MAX_VALIDATOR_BYTES).then(|| v.to_string())
-        };
-        Self {
-            etag: get(ETAG),
-            last_modified: get(LAST_MODIFIED),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.etag.is_none() && self.last_modified.is_none()
-    }
+/// A strong `ETag`: its server says that the same one means the same bytes. A weak one (`W/`) and
+/// `Last-Modified` promise less, and servers get the latter wrong.
+fn strong_etag(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(ETAG)?.to_str().ok()?;
+    (v.len() <= MAX_ETAG_BYTES && v.len() > 2 && v.starts_with('"') && v.ends_with('"'))
+        .then(|| v.to_string())
 }
 
 /// An answer had before: what [`fetch_if_changed`] compares with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Known {
-    /// The address that answered; the validators mean nothing to another one.
+    /// The address that answered; the `ETag` means nothing to another one.
     pub url: String,
-    pub validators: Validators,
+    pub etag: String,
 }
 
 /// GETs `url` under the guard (module docs). Errors carry no credential.
@@ -213,15 +196,8 @@ async fn fetch_hops(
             req = req.header(name, value);
         }
         let known = known.filter(|k| k.url == checked.as_str());
-        if let Some(Known { validators, .. }) = known {
-            for (name, value) in [
-                (IF_NONE_MATCH, &validators.etag),
-                (IF_MODIFIED_SINCE, &validators.last_modified),
-            ] {
-                if let Some(v) = value.as_deref().and_then(|v| HeaderValue::from_str(v).ok()) {
-                    req = req.header(name, v);
-                }
-            }
+        if let Some(known) = known {
+            req = req.header(IF_NONE_MATCH, known.etag.as_str());
         }
         let resp = req.send().await.map_err(transport)?;
         let status = resp.status();
@@ -263,7 +239,7 @@ async fn fetch_hops(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let validators = Validators::of(resp.headers());
+        let etag = strong_etag(resp.headers());
         let too_large = || {
             SourceError::invalid(
                 "too_large",
@@ -286,7 +262,7 @@ async fn fetch_hops(
             body: body.freeze(),
             content_type,
             final_url: checked.to_string(),
-            validators,
+            etag,
         }));
     }
     Err(SourceError::invalid(

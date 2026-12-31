@@ -265,6 +265,7 @@ async fn env_with(tweak: impl FnOnce(&mut FetchOpts)) -> Env {
         database_url: db.url.clone(),
         bind: "127.0.0.1:0".parse().unwrap(),
         licence: None,
+        source_events: false,
         tokens: vec![(tenant(), Secret::new(TOKEN))],
         storage_url: storage.url.clone(),
         storage_bucket: STORAGE_BUCKET.to_string(),

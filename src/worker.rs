@@ -119,8 +119,9 @@ pub async fn run_workers_with(
 /// How often the delete sweeper ([`run_delete_sweeper`]) looks for stale `deleting` jobs.
 pub const DELETE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Removes the credentials of ended runs (`source_credentials::sweep`) and resumes deletes nobody
-/// is working on any more: at start, then every `interval`, until
+/// Removes the credentials of ended runs (`source_credentials::sweep`), the jobs and notes of old
+/// source events (`jobs::sweep_events`, `source_events::prune`), and resumes deletes nobody is
+/// working on any more: at start, then every `interval`, until
 /// `shutdown`. A job `deleting` for longer than `stale_after` (`jobs::DELETING_STALE_AFTER` in
 /// production; a live delete refreshes `deleting_since` every `jobs::DELETE_HEARTBEAT`) is
 /// finished by [`jobs::sweep_deleting`]: the pod died mid-delete, the request's delete task was
@@ -143,6 +144,15 @@ pub async fn run_delete_sweeper(
         if let Err(e) = crate::db::source_credentials::sweep(&ctx.pool).await {
             tracing::warn!(error = %e, "removing the credentials of ended runs failed");
         }
+        // Also with source events switched off: those of before still age.
+        match crate::db::jobs::sweep_events(&ctx.pool, &ctx.storage).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(jobs = n, "deleted the jobs of old source events"),
+            Err(e) => tracing::warn!(error = %e, "deleting the jobs of old source events failed"),
+        }
+        if let Err(e) = crate::db::source_events::prune(&ctx.pool).await {
+            tracing::warn!(error = %e, "removing old notes of sources failed");
+        }
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(interval) => {}
@@ -159,7 +169,8 @@ async fn worker_loop(
 ) {
     tracing::debug!(worker, "worker started");
     while !shutdown.is_cancelled() {
-        match steps::claim_next(&ctx.pool, ctx.cfg.limits.max_attempts).await {
+        let (tries, events) = (ctx.cfg.limits.max_attempts, ctx.cfg.source_events);
+        match steps::claim_next_of(&ctx.pool, tries, events).await {
             Ok(Some(step)) => {
                 let span = tracing::info_span!(
                     "step",

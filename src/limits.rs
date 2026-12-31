@@ -150,18 +150,29 @@ pub const EVENT_MAX_ITEMS: usize = 50;
 pub const EVENT_MAX_BYTES: usize = 256 * 1024;
 /// How far an event's timestamp may be from this clock, either way.
 pub const EVENT_MAX_SKEW_S: i64 = 300;
-/// How long an accepted event is remembered. Its timestamp is refused long before that; this is
-/// for an origin that signs the same event again.
+/// How long an accepted event is remembered, and its jobs are kept (`jobs::sweep_events`). Its
+/// timestamp is refused long before that; this is for an origin that signs the same event again.
 pub const EVENT_REPLAY_DAYS: i32 = 7;
 /// Signing keys per source: two for a rotation, and some to spare for a second sender.
 pub const EVENT_MAX_KEYS: i64 = 4;
 /// Events of one source that may be waiting or running at once.
 pub const EVENT_MAX_OPEN: i64 = 50;
+/// Pages the events of one source may ask for in an hour. An origin that changes more is read
+/// sooner by a crawl or sitemap.
+pub const EVENT_MAX_PAGES_PER_HOUR: i64 = 1000;
 /// The removals of a source's events within this time count together
 /// (`source_events::weigh_removals`).
 pub const EVENT_REMOVALS_HOURS: i32 = 24;
+/// How long a page is remembered as gone, and how many pages per source; a run that read a page
+/// before that has long ended.
+pub const REMOVAL_NOTE_DAYS: i32 = 7;
+pub const REMOVAL_NOTES_MAX: i64 = 10_000;
+/// Pages one approval of removals names, and one page of their list (`api::removals`).
+pub const REMOVALS_PER_REQUEST: usize = 1000;
 /// The largest sitemap kept for a conditional request.
 pub const SITEMAP_KEEP_BYTES: usize = 5 * 1024 * 1024;
+/// How long a server is believed that says a sitemap did not change; then it is read in full.
+pub const SITEMAP_TRUST_DAYS: i32 = 7;
 
 /// The run ceiling of a step of `kind`.
 pub fn step_deadline(kind: crate::db::steps::StepKind) -> std::time::Duration {

@@ -329,6 +329,31 @@ impl StrataClient {
             .map_err(|e| upstream(format!("GET documents: unexpected body: {e}")))
     }
 
+    /// Whether leaf `store` holds any document of `source_id`; `None` when strata does not know the
+    /// store.
+    pub async fn holds_source(
+        &self,
+        tenant: Uuid,
+        store: Uuid,
+        source_id: &str,
+    ) -> crate::Result<Option<bool>> {
+        let mut url = url::Url::parse(&format!("{}/api/stores/{store}/documents", self.base))
+            .map_err(|e| IngestError::Config(format!("strata url: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("limit", "1")
+            .append_pair("source_id", source_id);
+        let (status, text) = self.call(tenant, self.http.get(url.as_str())).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(api_error("GET documents", status, &text));
+        }
+        let page: DocumentPage = serde_json::from_str(&text)
+            .map_err(|e| upstream(format!("GET documents: unexpected body: {e}")))?;
+        Ok(Some(!page.items.is_empty()))
+    }
+
     /// Deletes one document (`DELETE /api/documents/{id}`); already gone (404) is success.
     pub async fn delete_document(&self, tenant: Uuid, id: Uuid) -> crate::Result<()> {
         let (status, text) = self
