@@ -263,10 +263,11 @@ struct Held {
     refuses: std::sync::Mutex<HashSet<String>>,
     /// Item keys whose removal was asked for, in order.
     removals: std::sync::Mutex<Vec<String>>,
-    /// Item keys whose delivery is stored, but not answered while they are here, and whose removal
-    /// waits.
+    /// Item keys whose delivery is stored, but not answered while they are here.
     slow: std::sync::Mutex<HashSet<String>>,
-    /// Those of them being delivered or removed.
+    /// Item keys whose removal waits while they are here.
+    slow_removals: std::sync::Mutex<HashSet<String>>,
+    /// Those of both being delivered or removed.
     waiting: std::sync::Mutex<HashSet<String>>,
     /// The store was deleted.
     no_store: std::sync::atomic::AtomicBool,
@@ -294,8 +295,8 @@ impl Held {
         })
     }
 
-    async fn answer_slowly(&self, key: &str) {
-        while self.slow.lock().unwrap().contains(key) {
+    async fn answer_slowly(&self, slow: &std::sync::Mutex<HashSet<String>>, key: &str) {
+        while slow.lock().unwrap().contains(key) {
             self.waiting.lock().unwrap().insert(key.to_string());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -322,7 +323,7 @@ async fn delete_item(
     if held.refuses.lock().unwrap().contains(&key) {
         return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
     }
-    held.answer_slowly(&key).await;
+    held.answer_slowly(&held.slow_removals, &key).await;
     let gone = held.items.lock().unwrap().remove(&(source_id, key));
     let deleted = u8::from(gone.is_some());
     axum::Json(json!({"deleted": deleted, "kept": 0, "stores": deleted, "refused_stores": []}))
@@ -419,7 +420,7 @@ async fn strata_mock() -> (String, Received, Arc<Held>) {
                         }
                     };
                     if let Some(key) = body["item_key"].as_str() {
-                        held.answer_slowly(key).await;
+                        held.answer_slowly(&held.slow, key).await;
                     }
                     let code = if status == "created" {
                         StatusCode::CREATED
@@ -2092,7 +2093,7 @@ impl Env {
         Uuid::parse_str(v["jobs"][0]["job_id"].as_str().unwrap()).unwrap()
     }
 
-    /// Until strata is at work on the page `key`, which is one of `Held::slow`.
+    /// Until strata is at work on the page `key`, one of `Held::slow` or `Held::slow_removals`.
     async fn until_waiting(&self, key: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while !self.held.waiting.lock().unwrap().contains(&page(key)) {
@@ -3759,7 +3760,7 @@ async fn an_approved_page_that_was_delivered_meanwhile_stays() {
     let e = env(star(&FOUR), 1).await;
     let (_, run) = e.held_run().await;
     assert_eq!(e.approve(run, &["/1", "/2"]).await.0, StatusCode::ACCEPTED);
-    e.held.slow.lock().unwrap().insert(page("/1"));
+    e.held.slow_removals.lock().unwrap().insert(page("/1"));
     let workers = e.start_workers();
     e.until_waiting("/1").await;
     // The step has chosen both pages.
@@ -3767,7 +3768,7 @@ async fn an_approved_page_that_was_delivered_meanwhile_stays() {
     let parent = jobs::job(pool, tenant(), run).await.unwrap();
     let scope = Scope::of(&parent).unwrap();
     assert!(source_items::touch(pool, scope, &page("/2")).await.unwrap());
-    e.held.slow.lock().unwrap().clear();
+    e.held.slow_removals.lock().unwrap().clear();
     assert_eq!(e.ended(run).await["status"], "completed");
     workers.stop().await;
     assert_eq!(e.held().await, hub(&["/", "/2", "/3", "/4"]));
