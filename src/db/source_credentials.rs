@@ -2,7 +2,7 @@
 //! their parent's. It goes only to the origin it was given for, and [`sweep`] removes it once the
 //! run has ended.
 
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::Result;
@@ -33,7 +33,7 @@ pub(crate) async fn insert(tx: &mut PgConnection, job: Uuid, c: &Stored) -> Resu
 
 /// The credential of `job` or of its parent, with the id of the job it was given to.
 pub async fn of_job(pool: &PgPool, job: Uuid) -> Result<Option<(Uuid, Stored)>> {
-    let row: Option<(Uuid, String, String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+    let row = sqlx::query(
         "SELECT c.job_id, c.origin, c.header, c.ciphertext, c.nonce
          FROM ingest_jobs j JOIN source_credentials c ON c.job_id IN (j.id, j.parent_job_id)
          WHERE j.id = $1 LIMIT 1",
@@ -41,17 +41,18 @@ pub async fn of_job(pool: &PgPool, job: Uuid) -> Result<Option<(Uuid, Stored)>> 
     .bind(job)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(id, origin, header, ciphertext, nonce)| {
-        let sealed = Sealed { ciphertext, nonce };
-        (
-            id,
-            Stored {
-                origin,
-                header,
-                sealed,
+    row.map(|r| {
+        let stored = Stored {
+            origin: r.try_get("origin")?,
+            header: r.try_get("header")?,
+            sealed: Sealed {
+                ciphertext: r.try_get("ciphertext")?,
+                nonce: r.try_get("nonce")?,
             },
-        )
-    }))
+        };
+        Ok((r.try_get("job_id")?, stored))
+    })
+    .transpose()
 }
 
 /// Removes the credentials of runs that have ended, children included. Returns how many.
