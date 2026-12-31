@@ -2,7 +2,7 @@
 //! (plus `download_images: true` and `link_query` / `sort_links_by_score` when asked, see
 //! [`ScrapeOpts`]), licence token as `X-Tenant-Id: Bearer <token>` when configured. Response
 //! fields used (webscraper_service `src/schemas/scrape.py` `ScrapeResponse`): `url`,
-//! `final_url`, `title`, `markdown_content`, `status` (`completed` | `failed` | …), `error`,
+//! `final_url`, `title`, `markdown_content`, `text_content`, `status` (`completed` | `failed` | …), `error`,
 //! `links[].url` and `images[]` (`src`, `alt`, `mime_type`, `content_base64`). The answer is
 //! read up to `MAX_SCRAPE_RESPONSE_BYTES`; a larger one with images is asked for again without.
 
@@ -30,6 +30,8 @@ pub struct Scraped {
     pub final_url: String,
     pub title: Option<String>,
     pub markdown: String,
+    /// All visible text, with the navigation the markdown leaves out.
+    pub text: Option<String>,
     /// `links[].url`, in the scraper's order (empty ones dropped).
     pub links: Vec<String>,
     /// `images[]` (only with [`ScrapeOpts::download_images`] do they carry content).
@@ -84,6 +86,8 @@ struct ScrapeResponse {
     final_url: Option<String>,
     title: Option<String>,
     markdown_content: Option<String>,
+    #[serde(default)]
+    text_content: Option<String>,
     status: Option<String>,
     error: Option<String>,
     #[serde(default)]
@@ -263,6 +267,7 @@ impl WebscraperClient {
                 .unwrap_or_else(|| url.to_string()),
             title: r.title.filter(|t| !t.trim().is_empty()),
             markdown,
+            text: r.text_content,
             links: r
                 .links
                 .unwrap_or_default()

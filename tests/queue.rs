@@ -104,6 +104,7 @@ fn step_kinds_round_trip_with_stages() {
         (StepKind::TranscribeSegment, "transcribe_segment", 50),
         (StepKind::Bundle, "bundle", 60),
         (StepKind::Deliver, "deliver", 70),
+        (StepKind::Retract, "retract", 80),
     ];
     for (kind, s, stage) in all {
         assert_eq!(kind.as_str(), s);

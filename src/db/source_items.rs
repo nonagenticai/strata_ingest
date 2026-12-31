@@ -2,15 +2,18 @@
 //! them: an unchanged page is not converted, captioned or embedded again, and a page the walk did
 //! not reach is told apart from one that is gone.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::db::jobs::Job;
 use crate::error::Result;
+use crate::pipeline::retract::WalkEnd;
 
 /// Longest item key (strata's limit); a page with a longer URL has no key and is deduplicated on
 /// its text only.
@@ -173,69 +176,122 @@ pub async fn record(
     Ok(())
 }
 
-/// Locks the parent job row, so a walk's end and a page found gone do not cross.
-async fn lock_parent(tx: &mut PgConnection, parent: Uuid) -> Result<()> {
-    sqlx::query("SELECT 1 FROM ingest_jobs WHERE id = $1 FOR UPDATE")
-        .bind(parent)
-        .execute(tx)
-        .await?;
-    Ok(())
+/// The pages of `parent`'s run whose child was answered 404 / 410.
+pub async fn gone_children(pool: &PgPool, parent: &Job) -> Result<HashSet<String>> {
+    let urls: Vec<String> = sqlx::query_scalar(
+        "SELECT j.source->>'url' FROM ingest_jobs j
+         JOIN ingest_steps s ON s.job_id = j.id AND s.kind = 'acquire' AND s.status = 'completed'
+         WHERE j.parent_job_id = $1 AND j.tenant = $2 AND s.output->>'gone' = 'true'",
+    )
+    .bind(parent.id)
+    .bind(parent.tenant)
+    .fetch_all(pool)
+    .await?;
+    Ok(urls.into_iter().collect())
 }
 
-/// The origin says page `url` of a run is gone: it is forgotten, and `parent` no longer keeps its
-/// document.
-pub async fn forget(pool: &PgPool, s: Scope<'_>, parent: Uuid, url: &str) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    lock_parent(&mut tx, parent).await?;
-    let gone: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM source_items
-         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND (url = $4 OR item_key = $4)
-         RETURNING document_id",
+/// A page known before the run.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Known {
+    pub item_key: String,
+    /// It is gone (`pipeline::retract`).
+    pub remove: bool,
+}
+
+/// The pages this walk (or a run before walks were recorded) knew when `parent` started, and which
+/// of them are gone. A page delivered since `parent` started, by any run, is not.
+pub async fn known(
+    pool: &PgPool,
+    s: Scope<'_>,
+    parent: &Job,
+    end: &WalkEnd,
+    gone: &HashSet<String>,
+    complete: bool,
+) -> Result<Vec<Known>> {
+    // An address that is gone may have redirected to a page that is still there.
+    let found = end.found.iter().map(String::as_str);
+    let live: Vec<&str> = found.filter(|u| !gone.contains(*u)).collect();
+    let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+    Ok(sqlx::query_as(
+        "SELECT item_key, seen_at < $5 AND (gone OR ($8 AND missing AND walks = ARRAY[$4])) AS remove
+         FROM (SELECT item_key, seen_at, walks,
+                      item_key = ANY($6) OR (url = ANY($6) AND item_key <> ALL($7)) AS gone,
+                      url <> ALL($7) AND item_key <> ALL($7) AS missing
+               FROM source_items
+               WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND first_seen_at < $5) i
+         WHERE gone OR walks = '{}' OR $4 = ANY(walks)
+         ORDER BY item_key",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
-    .bind(url)
-    .fetch_all(&mut *tx)
-    .await?;
+    .bind(&end.walk)
+    .bind(parent.created_at)
+    .bind(gone)
+    .bind(live)
+    .bind(complete)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Forgets a page strata no longer has, unless it was delivered again since `before`.
+pub async fn forget(
+    pool: &PgPool,
+    s: Scope<'_>,
+    item_key: &str,
+    before: DateTime<Utc>,
+) -> Result<()> {
     sqlx::query(
-        "UPDATE ingest_jobs SET document_ids = ARRAY(
-           SELECT d FROM unnest(document_ids) WITH ORDINALITY AS t(d, n)
-           WHERE d <> ALL($2) ORDER BY n), updated_at = now()
-         WHERE id = $1 AND document_ids && $2",
+        "DELETE FROM source_items
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4 AND seen_at < $5",
     )
-    .bind(parent)
-    .bind(&gone)
-    .execute(&mut *tx)
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(item_key)
+    .bind(before)
+    .execute(pool)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
-/// The end of `parent`'s walk over the source, which found `urls`. `complete`: every page of the
-/// source was enumerated, so the pages not among them are gone and forgotten. Otherwise nothing
-/// is known about the pages not found, and `parent` keeps the documents of all known pages in its
-/// `document_ids`: a caller that deletes what a run did not deliver then deletes none of them.
-/// Returns how many documents were kept that way.
+/// The end of `parent`'s walk, after its removals: the walk is recorded on the pages it found.
+/// `settled` (complete and not held): it no longer finds the others, which other walks still do.
+/// Otherwise `parent` keeps the documents of all known pages in its `document_ids`: a caller that
+/// deletes what a run did not deliver then deletes none of them. Returns how many were kept that
+/// way.
 pub async fn finish_walk(
     pool: &PgPool,
     s: Scope<'_>,
     parent: &Job,
-    urls: &[String],
-    complete: bool,
+    end: &WalkEnd,
+    settled: bool,
 ) -> Result<u64> {
     let mut tx = pool.begin().await?;
-    lock_parent(&mut tx, parent.id).await?;
-    let kept = if complete {
+    sqlx::query(
+        "UPDATE source_items SET walks = array_append(walks, $4)
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3
+           AND (url = ANY($5) OR item_key = ANY($5)) AND $4 <> ALL(walks)",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(&end.walk)
+    .bind(&end.found)
+    .execute(&mut *tx)
+    .await?;
+    let kept = if settled {
         sqlx::query(
-            "DELETE FROM source_items
-             WHERE tenant = $1 AND store_id = $2 AND source_id = $3
-               AND url <> ALL($4) AND item_key <> ALL($4) AND seen_at < $5",
+            "UPDATE source_items SET walks = array_remove(walks, $4)
+             WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND $4 = ANY(walks)
+               AND cardinality(walks) > 1
+               AND url <> ALL($5) AND item_key <> ALL($5) AND seen_at < $6",
         )
         .bind(s.tenant)
         .bind(s.store_id)
         .bind(s.source_id)
-        .bind(urls)
+        .bind(&end.walk)
+        .bind(&end.found)
         .bind(parent.created_at)
         .execute(&mut *tx)
         .await?;

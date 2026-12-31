@@ -85,11 +85,14 @@ enum Source {
         /// The credential kind of a site behind a login (`pipeline::site_auth`).
         #[serde(default)]
         auth: Option<String>,
+        /// The text every signed-in page contains.
+        #[serde(default)]
+        marker: Option<String>,
         /// The crawl / sitemap job that found the page.
         #[serde(default)]
         parent_job_id: Option<uuid::Uuid>,
     },
-    /// A crawl / sitemap parent: its only step is Discover (`pipeline::discover`).
+    /// A crawl / sitemap parent: its steps are Discover and Retract (`pipeline::discover`).
     Crawl {
         url: String,
     },
@@ -147,6 +150,7 @@ pub async fn run_step(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         StepKind::TranscribeSegment => transcribe_segment(ctx, step).await,
         StepKind::Bundle => bundle(ctx, step).await,
         StepKind::Deliver => deliver(ctx, step).await,
+        StepKind::Retract => super::retract::retract(ctx, step).await,
     }
 }
 
@@ -163,8 +167,8 @@ pub async fn run_step(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
 /// A page of a source (`meta.source_id`) is compared with what was last delivered
 /// (`source_items`): when it is unchanged, by its sitemap `<lastmod>` or by its content, its
 /// bundle goes to Deliver again and no page is converted, captioned or embedded
-/// ([`redeliver`]). A crawl / sitemap page that is gone (404, 410) is forgotten and its job
-/// completes without a document.
+/// ([`redeliver`]). The job of a crawl / sitemap page that is gone (404, 410) completes
+/// without a document; the parent's Retract step removes the page.
 async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let job = load_job(ctx, step).await?;
     let key = original_key(step.tenant, step.job_id);
@@ -215,6 +219,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             prefetched,
             lastmod,
             auth,
+            marker,
             parent_job_id,
         } => {
             let scope = Scope::of(&job);
@@ -274,17 +279,13 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 header,
             };
             let page = match (ctx.webscraper.scrape_with(&url, &opts).await, parent_job_id) {
-                (Err(e), Some(parent)) if e.code == PAGE_GONE => {
-                    if let Some(scope) = scope {
-                        source_items::forget(&ctx.pool, scope, parent, &url)
-                            .await
-                            .map_err(internal)?;
-                    }
+                // The parent's Retract step reads this output and removes the page.
+                (Err(e), Some(_)) if e.code == PAGE_GONE => {
                     return Ok((done(json!({ "gone": true, "url": url })), vec![]));
                 }
                 (page, _) => page?,
             };
-            site_auth::check_not_login(auth.as_deref(), &url, &page.final_url)?;
+            site_auth::check_page(auth.as_deref(), marker.as_deref(), &url, &page)?;
             let images = inline_page_images(
                 &page.markdown,
                 &page.final_url,
@@ -337,7 +338,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             return Err(err(
                 ErrorClass::InvalidRequest,
                 "invalid_source",
-                "a crawl / sitemap parent has only a Discover step",
+                "a crawl / sitemap parent has no Acquire step",
             ));
         }
     };

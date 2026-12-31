@@ -43,6 +43,7 @@ use crate::limits::{
 use crate::netguard;
 use crate::pipeline::Ctx;
 use crate::pipeline::discover::{CrawlConfig, Discovery, SitemapConfig};
+use crate::pipeline::retract::ACCEPT_REMOVALS_META;
 use crate::pipeline::site_auth::{self, SiteAuthIn};
 use crate::sources::fetch::{self, Auth};
 use crate::sources::records::{csv_records_with, json_records_with};
@@ -512,6 +513,9 @@ struct DiscoveryJobIn {
     source_id: Option<String>,
     #[serde(default)]
     source_run: Option<String>,
+    /// This run may remove any number of the source's pages (`pipeline::retract`).
+    #[serde(default)]
+    accept_removals: bool,
     source: DiscoverySourceIn,
     #[serde(default)]
     options: Option<Value>,
@@ -656,6 +660,7 @@ fn crawl_config(config: Value) -> Result<CrawlConfig> {
         allowed_domains,
         link_query,
         auth: None,
+        marker: None,
     })
 }
 
@@ -683,6 +688,7 @@ fn sitemap_config(config: Value) -> Result<SitemapConfig> {
         include,
         exclude,
         auth: None,
+        marker: None,
     })
 }
 
@@ -698,7 +704,7 @@ fn sitemap_config(config: Value) -> Result<SitemapConfig> {
 ///
 /// Nothing is fetched here: the job's Discover step finds the pages and creates one url child job
 /// each (`pipeline::discover`). A site behind a login takes `config.auth` `{"type": "bearer" |
-/// "basic" | "cookie"}` with `credentials.secret` (`pipeline::site_auth`; never echoed). `mapping`
+/// "basic" | "cookie", "marker"?}` with `credentials.secret` (`pipeline::site_auth`; never echoed). `mapping`
 /// belongs to api / datatable sources (a non-null one is 422); every config problem (unknown
 /// field, range, a URL the url-job guard refuses) is 422 `invalid_input`; options / source_id /
 /// source_run / store as for every job.
@@ -716,7 +722,9 @@ async fn discovery_job(ctx: &Ctx, tenant: Uuid, mut body: Value) -> Result<(Uuid
     {
         None | Some(Value::Null) => None,
         Some(v) => Some(serde_json::from_value::<SiteAuthIn>(v).map_err(|_| {
-            invalid("`source.config.auth` must be {\"type\": \"bearer|basic|cookie\"}")
+            invalid(
+                "`source.config.auth` must be {\"type\": \"bearer|basic|cookie\", \"marker\"?: \"…\"}",
+            )
         })?),
     };
     let auth = match (auth, secret) {
@@ -755,10 +763,11 @@ async fn discovery_job(ctx: &Ctx, tenant: Uuid, mut body: Value) -> Result<(Uuid
     let credential = match auth {
         None => None,
         Some((a, secret)) => {
-            let (url, kind) = match &mut discovery {
-                Discovery::Crawl(c) => (&c.url, &mut c.auth),
-                Discovery::Sitemap(c) => (&c.url, &mut c.auth),
+            let (url, kind, marker) = match &mut discovery {
+                Discovery::Crawl(c) => (&c.url, &mut c.auth, &mut c.marker),
+                Discovery::Sitemap(c) => (&c.url, &mut c.auth, &mut c.marker),
             };
+            *marker = a.marker()?;
             let url = discovery_url(url)?;
             let sealed = site_auth::seal(ctx, tenant, id, &url, &a, &secret)?;
             *kind = Some(a.kind);
@@ -775,6 +784,9 @@ async fn discovery_job(ctx: &Ctx, tenant: Uuid, mut body: Value) -> Result<(Uuid
     // Every page's child job inherits these (`jobs::add_children`).
     let mut meta = initial_meta(source_id.as_deref(), source_run.as_deref());
     fields.add_to(&mut meta);
+    if b.accept_removals {
+        meta[ACCEPT_REMOVALS_META] = json!(true);
+    }
     jobs::create_discovery(&ctx.pool, id, new, &meta, credential.as_ref()).await?;
     Ok((id, "queued"))
 }

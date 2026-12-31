@@ -565,6 +565,7 @@ fn limits_defaults_and_overrides() {
     assert_eq!(d.max_attempts, 10, "R34");
     assert_eq!(d.max_ocr_input_bytes, 50 * 1024 * 1024);
     assert_eq!(d.docling_ocr_engine, "easyocr");
+    assert_eq!(d.max_removal_percent, 25);
 
     let providers = TempFile::new("region = \"eu\"\n");
     let mut e = full_env(&providers);
@@ -589,6 +590,11 @@ fn limits_defaults_and_overrides() {
     e.insert("STRATA_INGEST_CONVERT_PAGES_PER_WINDOW".into(), "4".into());
     assert_eq!(cfg.limits.max_ocr_input_bytes, 1024);
     assert_eq!(cfg.limits.docling_ocr_engine, "tesseract");
+
+    for (percent, valid) in [("0", false), ("101", false), ("100", true)] {
+        e.insert("STRATA_INGEST_MAX_REMOVAL_PERCENT".into(), percent.into());
+        assert_eq!(Config::from_map(&e).is_ok(), valid, "{percent}");
+    }
 
     // The upload limit may be lowered, never raised past storage_service's scan limit.
     e.insert(

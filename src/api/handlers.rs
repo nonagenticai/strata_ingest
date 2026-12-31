@@ -263,7 +263,7 @@ struct UrlJobsIn {
     supersedes: Option<Vec<String>>,
     #[serde(default)]
     provenance: Option<ProvenanceIn>,
-    /// `{"type": "bearer" | "basic" | "cookie"}` with `credentials`, for pages behind a login.
+    /// `{"type": "bearer" | "basic" | "cookie", "marker"?}` with `credentials`, for pages behind a login.
     #[serde(default)]
     auth: Option<SiteAuthIn>,
 }
@@ -355,6 +355,9 @@ async fn url_jobs(ctx: &Ctx, tenant: Uuid, mut body: Value) -> Result<Vec<Uuid>>
             None => None,
             Some((a, secret)) => {
                 source["auth"] = json!(a.kind);
+                if let Some(marker) = a.marker()? {
+                    source["marker"] = json!(marker);
+                }
                 let url = url::Url::parse(&url).map_err(|e| bad(e.to_string()))?;
                 Some(site_auth::seal(ctx, tenant, id, &url, a, secret)?)
             }
