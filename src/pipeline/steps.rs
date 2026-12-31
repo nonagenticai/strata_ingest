@@ -78,7 +78,7 @@ enum Source {
         /// A crawl child whose page the parent's Discover step already scraped and stored at
         /// the original key (`pipeline::discover`): Acquire records it instead of scraping.
         #[serde(default)]
-        prefetched: Option<Prefetched>,
+        prefetched: Option<Box<Prefetched>>,
         /// A sitemap child: the page's `<lastmod>`.
         #[serde(default)]
         lastmod: Option<String>,

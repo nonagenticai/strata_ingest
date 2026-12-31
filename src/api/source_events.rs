@@ -155,8 +155,8 @@ fn signature(header: &str) -> Option<[u8; 32]> {
             .and_then(|d| u8::try_from(d).ok())
     };
     let mut out = [0u8; 32];
-    for (o, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
-        *o = (digit(pair[0])? << 4) | digit(pair[1])?;
+    for (o, [high, low]) in out.iter_mut().zip(hex.as_chunks().0) {
+        *o = (digit(*high)? << 4) | digit(*low)?;
     }
     Some(out)
 }
