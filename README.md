@@ -267,6 +267,8 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   (`kept_documents` in the retract output), so a caller that deletes what the run did not name deletes none of them.
 - **Upgrading from 0.1.** Stop every old replica before the first new one starts (strategy `Recreate`, or scale to 0): an
   old one fails on each claim while a `retract` step waits. Going back is not possible once the migration has run.
+  Pages of a source that ever used a credential, and pages whose job was deleted, count as signed-in until they are
+  delivered again: if such a page disappears before that, it is kept until somebody removes it.
 - Discovery that finds no page (an empty sitemap, filters that keep nothing, a refused start page) fails the parent
   with `error.code` `no_pages_discovered` (not retried, no children) instead of completing empty: a completed run
   replaces the source's earlier documents downstream (care-bus), and an empty one would wipe them.
