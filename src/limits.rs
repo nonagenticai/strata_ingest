@@ -139,6 +139,8 @@ const _: () = assert!(CRAWL_MAX_LINKS_PER_PAGE > CRAWL_MAX_PAGES);
 pub const DEFAULT_MAX_REMOVAL_PERCENT: u32 = 25;
 /// Pages a sync may remove whatever their share, so a source of a few pages still syncs.
 pub const REMOVAL_ALWAYS_ALLOWED: usize = 2;
+/// Known pages that no walk claims which one run asks for directly; the next run asks for others.
+pub const MAX_ASKED_PER_RUN: i64 = 100;
 
 /// The run ceiling of a step of `kind`.
 pub fn step_deadline(kind: crate::db::steps::StepKind) -> std::time::Duration {

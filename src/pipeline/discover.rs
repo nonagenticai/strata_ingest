@@ -62,8 +62,8 @@ use crate::error::{IngestError, StepError};
 use crate::infra::storage::StorageError;
 use crate::infra::webscraper::{PAGE_GONE, SITE_UNAVAILABLE, SOURCE_AUTH, ScrapeOpts};
 use crate::limits::{
-    CRAWL_MAX_LINKS_PER_PAGE, SITEMAP_MAX_BYTES, SITEMAP_MAX_CHILD_SITEMAPS, SITEMAP_MAX_ENTRIES,
-    SITEMAP_MAX_FETCHES, SITEMAP_MAX_LEVELS,
+    CRAWL_MAX_LINKS_PER_PAGE, MAX_ASKED_PER_RUN, SITEMAP_MAX_BYTES, SITEMAP_MAX_CHILD_SITEMAPS,
+    SITEMAP_MAX_ENTRIES, SITEMAP_MAX_FETCHES, SITEMAP_MAX_LEVELS,
 };
 use crate::netguard::{self, ResolveError};
 use crate::providers::ErrorClass;
@@ -111,8 +111,8 @@ pub struct SitemapConfig {
 }
 
 impl Discovery {
-    /// Names the walk among the walks of a source: what it looks for, not how far it goes, so a
-    /// run with other filters is another walk and one with a lower cap is the same walk.
+    /// Names the walk among the walks of a source: which pages it covers. A run with other filters
+    /// or another depth is another walk; one with a lower page cap is the same, cut short.
     pub fn walk_id(&self) -> String {
         let sorted = |v: &[String]| {
             let mut v = v.to_vec();
@@ -120,13 +120,31 @@ impl Discovery {
             v
         };
         let what = match self {
-            Discovery::Crawl(c) => json!(["crawl", c.url, sorted(&c.allowed_domains)]),
+            Discovery::Crawl(c) => {
+                json!(["crawl", c.url, sorted(&c.allowed_domains), c.max_depth])
+            }
             Discovery::Sitemap(c) => {
                 json!(["sitemap", c.url, sorted(&c.include), sorted(&c.exclude)])
             }
         };
         let digest = Sha256::digest(what.to_string().as_bytes());
         digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A child's source for page `url`.
+    fn page_source(&self, parent: Uuid, url: &str) -> Value {
+        let (from, auth, marker) = match self {
+            Discovery::Crawl(c) => (&c.url, &c.auth, &c.marker),
+            Discovery::Sitemap(c) => (&c.url, &c.auth, &c.marker),
+        };
+        let mut source = json!({ "kind": "url", "url": url, "parent_job_id": parent });
+        if let Some(auth) = auth {
+            source["auth"] = json!(auth);
+        }
+        if let Some(marker) = marker_for(marker, from, url) {
+            source["marker"] = json!(marker);
+        }
+        source
     }
 }
 
@@ -156,7 +174,8 @@ pub fn child_id(parent: Uuid, url: &str) -> Uuid {
 struct PageRecord {
     url: String,
     depth: u32,
-    /// In-scope links of the page (already filtered and normalised), in page order.
+    /// In-scope links of the page (already filtered and normalised), in page order. Those of a
+    /// page at `max_depth` are not followed.
     links: Vec<String>,
     /// The page original was stored for the child (it does not scrape again).
     prefetched: bool,
@@ -189,20 +208,57 @@ pub async fn discover(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             format!("a Discover step needs a crawl or sitemap source: {e}"),
         )
     })?;
-    let (output, end) = match &d {
-        Discovery::Crawl(cfg) => crawl(ctx, step, &parent, cfg, d.walk_id()).await?,
-        Discovery::Sitemap(cfg) => sitemap(ctx, step, &parent, cfg, d.walk_id()).await?,
+    let (mut output, mut end) = match &d {
+        Discovery::Crawl(cfg) => crawl(ctx, step, &parent, &d, cfg).await?,
+        Discovery::Sitemap(cfg) => sitemap(ctx, step, &parent, &d, cfg).await?,
     };
     // Without a source there is nothing to compare the next run with.
-    if Scope::of(&parent).is_none() {
+    let Some(scope) = Scope::of(&parent) else {
         return Ok((done(output), vec![]));
-    }
+    };
+    end.asked = ask_directly(ctx, step, &parent, scope, &d, &end).await?;
+    output["asked"] = json!(end.asked.len());
     let input = serde_json::to_value(&end)
         .map_err(|e| internal(IngestError::InvalidInput(e.to_string())))?;
     Ok((
         done(output),
         vec![(StepKind::Retract, String::new(), input)],
     ))
+}
+
+/// Creates a child for known pages that neither this walk found nor an active walk claims, at most
+/// [`MAX_ASKED_PER_RUN`]: only the page itself can tell whether it is still there. Returns their
+/// item keys.
+async fn ask_directly(
+    ctx: &Ctx,
+    step: &ClaimedStep,
+    parent: &Job,
+    scope: Scope<'_>,
+    d: &Discovery,
+    end: &WalkEnd,
+) -> Result<Vec<String>, StepError> {
+    source_items::walk_runs(&ctx.pool, scope, &end.walk)
+        .await
+        .map_err(internal)?;
+    let pages = source_items::unclaimed(&ctx.pool, scope, parent, &end.found, MAX_ASKED_PER_RUN)
+        .await
+        .map_err(internal)?;
+    let mut children = Vec::new();
+    for url in &pages {
+        if !matches!(page_host(ctx, url).await, HostCheck::Public) {
+            continue;
+        }
+        let mut source = d.page_source(parent.id, url);
+        source["asked"] = json!(true);
+        children.push(NewChild {
+            id: child_id(parent.id, url),
+            source,
+        });
+    }
+    jobs::add_children(&ctx.pool, step, parent, &children, None)
+        .await
+        .map_err(internal)?;
+    Ok(pages)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -270,8 +326,8 @@ async fn crawl(
     ctx: &Ctx,
     step: &ClaimedStep,
     parent: &Job,
+    d: &Discovery,
     cfg: &CrawlConfig,
-    walk: String,
 ) -> Result<(Value, WalkEnd), StepError> {
     let start = netguard::check_url(&cfg.url)
         .map_err(|e| err(ErrorClass::InvalidRequest, "invalid_source", e.to_string()))?;
@@ -280,6 +336,8 @@ async fn crawl(
     let mut seen: HashSet<String> = HashSet::from([start]);
     let (mut found, mut gone): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut unopened = 0usize;
+    // In-scope links of pages at `max_depth`, and whether some were cut off.
+    let (mut beyond, mut beyond_cut): (HashSet<String>, bool) = (HashSet::new(), false);
     let (mut pages, mut prefetched, mut replayed, mut created) = (0usize, 0usize, 0usize, 0u64);
     let (mut skipped_unsafe, mut skipped_unresolvable, mut skipped_refused) = (0usize, 0, 0);
     // The cap is checked before a page is taken: what stays in the queue was not opened.
@@ -323,7 +381,7 @@ async fn crawl(
                         continue;
                     }
                 }
-                let scraped = scrape_page(ctx, parent, child, &url, depth, cfg).await;
+                let scraped = scrape_page(ctx, parent, child, &url, depth, d, cfg).await;
                 let (record, source) = match scraped {
                     // A page this reader may not see: whatever is known of it stays.
                     Err(e) if depth > 0 && e.code == SOURCE_AUTH => {
@@ -368,6 +426,9 @@ async fn crawl(
                     queue.push_back((link.clone(), depth + 1));
                 }
             }
+        } else {
+            beyond_cut |= record.links.len() >= CRAWL_MAX_LINKS_PER_PAGE;
+            beyond.extend(record.links);
         }
     }
     if pages == 0 {
@@ -376,9 +437,18 @@ async fn crawl(
              {skipped_unresolvable} unresolvable)"
         )));
     }
+    // A known page that is still linked, only too deep to be opened, is not absent.
+    if let Some(scope) = Scope::of(parent) {
+        let beyond: Vec<String> = beyond.into_iter().filter(|u| !seen.contains(u)).collect();
+        found.extend(
+            source_items::known_among(&ctx.pool, scope, &beyond)
+                .await
+                .map_err(internal)?,
+        );
+    }
     // A page that was not opened may link to pages nobody else links to.
     let skipped = skipped_unsafe + skipped_unresolvable + skipped_refused;
-    let complete = queue.is_empty() && unopened == 0 && skipped == 0;
+    let complete = queue.is_empty() && unopened == 0 && skipped == 0 && !beyond_cut;
     Ok((
         json!({
             "kind": "crawl",
@@ -395,10 +465,11 @@ async fn crawl(
             "complete": complete,
         }),
         WalkEnd {
-            walk,
+            walk: d.walk_id(),
             complete,
             found,
             gone,
+            asked: vec![],
         },
     ))
 }
@@ -439,17 +510,12 @@ async fn scrape_page(
     child: Uuid,
     url: &str,
     depth: u32,
+    d: &Discovery,
     cfg: &CrawlConfig,
 ) -> Result<(PageRecord, Value), StepError> {
-    let mut source = json!({ "kind": "url", "url": url, "parent_job_id": parent.id });
+    let mut source = d.page_source(parent.id, url);
     let auth = cfg.auth.as_deref();
-    if let Some(auth) = auth {
-        source["auth"] = json!(auth);
-    }
     let marker = marker_for(&cfg.marker, &cfg.url, url);
-    if let Some(marker) = marker {
-        source["marker"] = json!(marker);
-    }
     let opts = ScrapeOpts {
         download_images: true,
         link_query: cfg.link_query.clone(),
@@ -477,11 +543,7 @@ async fn scrape_page(
         }
     };
     site_auth::check_page(auth, marker, url, &page)?;
-    let links = if depth < cfg.max_depth {
-        crawl_links(&page.links, &cfg.allowed_domains, auth.is_some())
-    } else {
-        vec![]
-    };
+    let links = crawl_links(&page.links, &cfg.allowed_domains, auth.is_some());
     let final_url = url::Url::parse(&page.final_url)
         .ok()
         .map(|u| normalize(&u).to_string());
@@ -790,8 +852,8 @@ async fn sitemap(
     ctx: &Ctx,
     step: &ClaimedStep,
     parent: &Job,
+    d: &Discovery,
     cfg: &SitemapConfig,
-    walk_id: String,
 ) -> Result<(Value, WalkEnd), StepError> {
     let root = netguard::check_url(&cfg.url)
         .map_err(|e| err(ErrorClass::InvalidRequest, "invalid_source", e.to_string()))?;
@@ -842,15 +904,9 @@ async fn sitemap(
         .urls
         .iter()
         .map(|(u, lastmod)| {
-            let mut source = json!({ "kind": "url", "url": u, "parent_job_id": parent.id });
+            let mut source = d.page_source(parent.id, u);
             if let Some(m) = lastmod {
                 source["lastmod"] = json!(m);
-            }
-            if let Some(auth) = &cfg.auth {
-                source["auth"] = json!(auth);
-            }
-            if let Some(marker) = marker_for(&cfg.marker, &cfg.url, u) {
-                source["marker"] = json!(marker);
             }
             NewChild {
                 id: child_id(parent.id, u),
@@ -876,10 +932,11 @@ async fn sitemap(
             "sitemaps_truncated": walk.truncated,
         }),
         WalkEnd {
-            walk: walk_id,
+            walk: d.walk_id(),
             complete,
             found,
             gone: vec![],
+            asked: vec![],
         },
     ))
 }

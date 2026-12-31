@@ -198,8 +198,9 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   never replaces the page's document. When that is the start page, the run ends as `source_auth` and changes nothing.
   With `auth.marker` (≤ 200 chars, a text every signed-in page shows, such as the user's name) every page on the origin
   of the given URL must contain it. Without one, a page of at most 60 words is refused when its title or first heading
-  is that of a login page (and it asks for a password or another sign-in) or of an error page; a page that only mentions
-  login is accepted, and so is a login page asked for by its own address (`…/login`).
+  is that of a login page (and its HTML has a password or user name field) or of an error page; a page that only mentions
+  login is accepted, and so is a login page asked for by its own address (`…/login`). A login page with nothing but
+  buttons for other sign-in services is not recognised: give such a source a marker.
 - `mapping` is refused; every config problem, a URL the `url`-job guard refuses included, is
   `422 invalid_input`. Nothing is fetched in the request: `202` with the PARENT job (`job_id`, also in `jobs[0]`).
 - The parent's first step, `discover` (deadline 3600 s, retried like any step; when its attempts are used up the
@@ -233,18 +234,28 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
 - **Pages that are gone** (`retract`, jobs with a `source_id`): strata-ingest deletes a page's document from strata by
   `item_key` and forgets the page once strata has confirmed. Gone is a page that answered 404 / 410 (its own job
   completes with no document), and, after a walk that saw the whole source (`complete: true`), a page that walk found
-  before and no longer finds. A page strata does not delete does not stop the others; the step is then retried, and when
+  before and no longer finds. Right before each removal the page is checked again, so one that another run delivered or
+  found meanwhile stays. A page strata does not delete does not stop the others; the step is then retried, and when
   its attempts are used up the parent fails (`removal_unavailable`, `removal_refused`; `POST …/{id}/retry` resumes it).
 - A walk is not complete when it reached a page or URL cap, or when a page could not be opened (an error, a refused
-  page, a host that is not public or does not resolve) or a nested sitemap was refused or unreadable.
-- Each crawl or sitemap of a source, told apart by its URL and filters (`allowed_domains`, `include`, `exclude`), only
-  removes pages no other one finds. After a change of URL or filters the pages only the old one found stay in strata.
-- **Held runs.** A run that would remove more than `MAX_REMOVAL_PERCENT` of the pages it knows, and more than 2, removes
+  page, a host that is not public or does not resolve) or a nested sitemap was refused or unreadable. So while a site
+  links to a page that can never be opened, its crawl removes only pages that answer 404 / 410.
+- Each crawl or sitemap of a source, told apart by its URL, filters (`allowed_domains`, `include`, `exclude`) and
+  `max_depth`, only removes pages no other one finds. A page a crawl knows that is still linked, but from a page at
+  `max_depth`, stays.
+- Pages that no crawl or sitemap of the source claims: delivered before this was recorded (0.1), or found
+  only by one that has not run for 100 days (after a change of URL, filters or depth the old one no longer runs). They
+  are never taken for gone because a walk does not find them. The next run asks for each directly (at most 100 per run,
+  in turns; `asked` in the discover output): 404 / 410 removes it, a good answer makes it a page of this walk, and
+  anything else, a redirect included, leaves it. `meta.kept` `{"unclaimed", "other_walks"}` counts the pages a run left
+  in place that no walk, or only another walk, claims.
+- **Held runs.** A run that would remove more than `MAX_REMOVAL_PERCENT` of the pages its walk covers, and more than 2, removes
   nothing. It completes with `meta.held` `{"known", "to_remove"}`. To go through with it, send the job again with
   `"accept_removals": true` next to `source`.
-- A run whose walk was not complete, or that was held, puts the documents of every known page in the parent's
-  `document_ids` (`kept_documents` in the retract output), so a caller that deletes what the run did not name deletes
-  none of them.
+- The parent's `document_ids` hold the documents of all known pages that its children did not deliver
+  (`kept_documents` in the retract output), so a caller that deletes what the run did not name deletes none of them.
+- **Upgrading from 0.1.** Stop every old replica before the first new one starts (strategy `Recreate`, or scale to 0): an
+  old one fails on each claim while a `retract` step waits. Going back is not possible once the migration has run.
 - Discovery that finds no page (an empty sitemap, filters that keep nothing, a refused start page) fails the parent
   with `error.code` `no_pages_discovered` (not retried, no children) instead of completing empty: a completed run
   replaces the source's earlier documents downstream (care-bus), and an empty one would wipe them.

@@ -43,7 +43,7 @@ use crate::error::{IngestError, StepError};
 use crate::infra::docling::{DoclingOpts, PAGE_BREAK, PageStat};
 use crate::infra::storage::{ScanVerdict, StorageError};
 use crate::infra::strata::Origin;
-use crate::infra::webscraper::{PAGE_GONE, ScrapeOpts};
+use crate::infra::webscraper::{PAGE_GONE, SITE_UNAVAILABLE, ScrapeOpts};
 use crate::limits::{Limits, MAX_BUNDLE_BYTES};
 use crate::metering::Meter;
 use crate::providers::ocr::OcrInput;
@@ -91,6 +91,10 @@ enum Source {
         /// The crawl / sitemap job that found the page.
         #[serde(default)]
         parent_job_id: Option<uuid::Uuid>,
+        /// The page was known, but not found: it is asked for only to learn whether it is still
+        /// there (`discover::ask_directly`).
+        #[serde(default)]
+        asked: bool,
     },
     /// A crawl / sitemap parent: its steps are Discover and Retract (`pipeline::discover`).
     Crawl {
@@ -221,6 +225,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             auth,
             marker,
             parent_job_id,
+            asked,
         } => {
             let scope = Scope::of(&job);
             let pending = |final_url: &str, fingerprint: String| {
@@ -283,9 +288,21 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 (Err(e), Some(_)) if e.code == PAGE_GONE => {
                     return Ok((done(json!({ "gone": true, "url": url })), vec![]));
                 }
+                (Err(e), _)
+                    if asked
+                        && (e.class != ErrorClass::Retryable || e.code == SITE_UNAVAILABLE) =>
+                {
+                    return Ok(unread(&url, &e.code));
+                }
                 (page, _) => page?,
             };
-            site_auth::check_page(auth.as_deref(), marker.as_deref(), &url, &page)?;
+            match site_auth::check_page(auth.as_deref(), marker.as_deref(), &url, &page) {
+                Err(e) if asked => return Ok(unread(&url, &e.code)),
+                r => r?,
+            }
+            if asked && source_items::item_key(&page.final_url).as_deref() != Some(url.as_str()) {
+                return Ok(unread(&url, "redirected"));
+            }
             let images = inline_page_images(
                 &page.markdown,
                 &page.final_url,
@@ -296,6 +313,9 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             let images_report = images.report();
             let markdown = images.markdown;
             let size = markdown.len() as u64;
+            if size > max && asked {
+                return Ok(unread(&url, "too_large"));
+            }
             if size > max {
                 return Err(too_large(size, max));
             }
@@ -346,6 +366,12 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         done(output),
         vec![(StepKind::Scan, String::new(), json!({}))],
     ))
+}
+
+/// Acquire's result for a known page that was asked for directly and could not be read: nothing is
+/// delivered or removed, and the job does not fail, because no link names the page any more.
+fn unread(url: &str, why: &str) -> (StepOutput, Vec<(StepKind, String, Value)>) {
+    (done(json!({ "unread": why, "url": url })), vec![])
 }
 
 /// Notes `page` as the page this job delivers (`meta.item`). When it is the page last delivered,
@@ -2592,6 +2618,13 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         metadata: metadata.as_ref(),
         knowledge: knowledge.as_ref(),
     };
+    let sync = Scope::of(&job).zip(page.as_ref());
+    let known = match sync {
+        Some((scope, page)) => source_items::touch(&ctx.pool, scope, &page.item_key)
+            .await
+            .map_err(internal)?,
+        None => false,
+    };
     let d = ctx
         .strata
         .deliver(
@@ -2610,11 +2643,19 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     steps::append_document_id(&ctx.pool, step, d.document_id)
         .await
         .map_err(internal)?;
-    if let (Some(scope), Some(page)) = (Scope::of(&job), &page) {
+    if let Some((scope, page)) = sync {
         let (title, options) = (title.as_deref(), &job.options);
-        source_items::record(&ctx.pool, scope, page, title, options, d.document_id)
+        let id = d.document_id;
+        let stored = source_items::record(&ctx.pool, scope, page, title, options, id, known)
             .await
             .map_err(internal)?;
+        if !stored {
+            return Err(err(
+                ErrorClass::Retryable,
+                "page_removed",
+                format!("{} was removed during its delivery", page.item_key),
+            ));
+        }
     }
     Ok((
         done(json!({

@@ -387,11 +387,12 @@ pub(crate) async fn settle_cancelling(tx: &mut PgConnection, job_id: Uuid) -> Re
     Ok(())
 }
 
-/// Claims a runnable step: pending, due, of a queued/running job, and with every lower-stage
-/// step of its job completed or skipped (a Retract also waits for its job's children). Among those, a step of the job with the fewest running
-/// steps wins, then the oldest (`run_after`, `id`): jobs take turns instead of FIFO across all
-/// jobs. Leases it for `LEASE_S`, bumps `attempt`,
-/// and marks the job `running`. `None` when nothing is runnable. Expired leases are reaped first
+/// Claims a runnable step: pending, due, of a queued/running job, of a kind this binary knows (a
+/// newer one may have enqueued another during a rollout), and with every lower-stage step of its
+/// job completed or skipped (a Retract also waits for its job's children). Among those, a step of
+/// the job with the fewest running steps wins, then the oldest (`run_after`, `id`): jobs take
+/// turns instead of FIFO across all jobs. Leases it for `LEASE_S`, bumps `attempt`, and marks the
+/// job `running`. `None` when nothing is runnable. Expired leases are reaped first
 /// (see `reap_expired`); `max_attempts` is `Limits.max_attempts`.
 pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<ClaimedStep>> {
     reap_expired(pool, max_attempts).await?;
@@ -403,6 +404,7 @@ pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<Claim
              AND NOT EXISTS (SELECT 1 FROM ingest_steps p
                              WHERE p.job_id = s.job_id AND p.stage < s.stage
                                AND p.status NOT IN ('completed','skipped'))
+             AND s.kind = ANY($2)
              AND (s.kind <> 'retract' OR NOT EXISTS (
                    SELECT 1 FROM ingest_jobs c WHERE c.parent_job_id = s.job_id
                      AND c.status IN ('queued','running','cancelling')))
@@ -421,6 +423,7 @@ pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<Claim
          RETURNING s.id, s.job_id, j.tenant, s.kind, s.key, s.attempt, s.input",
     )
     .bind(LEASE_S as f64)
+    .bind(StepKind::ALL.map(StepKind::as_str).to_vec())
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {

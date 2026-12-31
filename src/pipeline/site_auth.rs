@@ -147,7 +147,7 @@ pub fn check_page(
             "{asked} does not contain the marker of signed-in pages"
         )));
     }
-    match stand_in(page.title.as_deref(), &page.markdown) {
+    match stand_in(page) {
         Some(StandIn::Login) if !is_login(asked) => {
             Err(refused(format!("{asked} answered with a login page")))
         }
@@ -187,19 +187,6 @@ const LOGIN_TITLES: [&str; 17] = [
     "se connecter",
     "iniciar sesión",
 ];
-/// What a login form asks for.
-const LOGIN_FIELDS: [&str; 10] = [
-    "password",
-    "passcode",
-    "single sign-on",
-    "continue with",
-    "sign in with",
-    "log in with",
-    "wachtwoord",
-    "passwort",
-    "mot de passe",
-    "contraseña",
-];
 const ERROR_TITLES: [&str; 32] = [
     "404",
     "error 404",
@@ -235,9 +222,10 @@ const ERROR_TITLES: [&str; 32] = [
     "wartungsarbeiten",
 ];
 
-/// Whether a short page calls itself a login page (and asks for a login) or an error page, in its
-/// title or its first heading.
-fn stand_in(title: Option<&str>, markdown: &str) -> Option<StandIn> {
+/// Whether a short page calls itself a login page (and has a field to sign in with) or an error
+/// page, in its title or its first heading.
+fn stand_in(page: &Scraped) -> Option<StandIn> {
+    let markdown = &page.markdown;
     let words = markdown
         .split_whitespace()
         .filter(|w| w.contains(char::is_alphanumeric));
@@ -247,11 +235,12 @@ fn stand_in(title: Option<&str>, markdown: &str) -> Option<StandIn> {
     let heading = markdown
         .lines()
         .find_map(|l| l.trim_start().strip_prefix('#'));
-    let named = |names: &[&str]| title.into_iter().chain(heading).any(|t| is_named(t, names));
-    let text = markdown.to_lowercase();
-    if named(&ERROR_TITLES) {
+    let titles = || page.title.as_deref().into_iter().chain(heading);
+    // `Help: Sign in` is about signing in; `Error: Page not found` is an error.
+    let error = |t: &str| t.split(':').any(|part| is_named(part, &ERROR_TITLES));
+    if titles().any(error) {
         Some(StandIn::Error)
-    } else if named(&LOGIN_TITLES) && LOGIN_FIELDS.iter().any(|f| text.contains(f)) {
+    } else if page.login_field && titles().any(|t| is_named(t, &LOGIN_TITLES)) {
         Some(StandIn::Login)
     } else {
         None
@@ -262,7 +251,7 @@ fn stand_in(title: Option<&str>, markdown: &str) -> Option<StandIn> {
 fn is_named(title: &str, names: &[&str]) -> bool {
     let title = squash(&title.to_lowercase().replace('’', "'"));
     title
-        .split(['|', '·', '–', '—', ':'])
+        .split(['|', '·', '–', '—'])
         .flat_map(|part| part.split(" - "))
         .map(|part| part.trim_matches(|c: char| !c.is_alphanumeric()))
         .any(|part| names.contains(&part))
@@ -356,6 +345,7 @@ mod tests {
             title: Some(title.into()),
             markdown: markdown.into(),
             text: None,
+            login_field: false,
             links: vec![],
             images: vec![],
         }
@@ -365,12 +355,25 @@ mod tests {
         check_page(None, marker, asked, p).err().map(|e| e.code)
     }
 
+    fn form(title: &str, markdown: &str) -> Scraped {
+        Scraped {
+            login_field: true,
+            ..page(title, markdown)
+        }
+    }
+
     #[test]
     fn a_page_that_calls_itself_a_login_or_error_page_is_refused() {
         for (title, markdown) in [
             ("Log in | Example", FORM),
             ("Example - Sign in", FORM),
             ("Example", "# Inloggen\n\nWachtwoord"),
+        ] {
+            let got = check(ASKED, None, &form(title, markdown));
+            assert_eq!(got.as_deref(), Some("source_auth"), "{title}");
+        }
+        for (title, markdown) in [
+            ("Error: Page not found", "Oops"),
             ("Page not found", "# Oops\n\nThis page does not exist."),
             ("503 Service Temporarily Unavailable", "nginx"),
             (
@@ -388,6 +391,8 @@ mod tests {
     fn a_page_about_logging_in_or_maintenance_is_a_page() {
         let long = format!("# Log in\n\n{}password", "Open the app first. ".repeat(20));
         for (title, markdown) in [
+            ("Help: Sign in", "Enter your e-mail and your password."),
+            ("Sign in | Help", "Enter your e-mail and your password."),
             ("How to log in", "Enter your e-mail and your password."),
             ("Log in", "Use the button at the top right."),
             ("Opening hours", "Log in with your password to book."),
@@ -397,9 +402,17 @@ mod tests {
         ] {
             assert_eq!(check(ASKED, None, &page(title, markdown)), None, "{title}");
         }
+        // An article on a site that shows a login field on every page.
+        for (title, markdown) in [
+            ("Help: Sign in", "Enter your password."),
+            ("Log in", long.as_str()),
+            ("Opening hours", "Log in with your password to book."),
+        ] {
+            assert_eq!(check(ASKED, None, &form(title, markdown)), None, "{title}");
+        }
         // The site's own login page, asked for by its address.
         let own = "https://app.example/login";
-        assert_eq!(check(own, None, &page("Log in", FORM)), None);
+        assert_eq!(check(own, None, &form("Log in", FORM)), None);
     }
 
     #[test]

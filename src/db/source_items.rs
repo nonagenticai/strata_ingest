@@ -8,7 +8,7 @@ use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::jobs::Job;
@@ -20,6 +20,9 @@ use crate::pipeline::retract::WalkEnd;
 pub const MAX_ITEM_KEY_CHARS: usize = 2000;
 /// How long a sitemap's unchanged `<lastmod>` is believed before the page is read again.
 pub const LASTMOD_TRUST: TimeDelta = TimeDelta::days(7);
+/// How long a walk that does not run still claims the pages it found: longer than a quarter, so a
+/// job that runs that rarely is not taken for one that was replaced.
+pub const WALK_ACTIVE_DAYS: i32 = 100;
 /// A date without a time ends at a different moment per time zone.
 const DATE_SLACK: TimeDelta = TimeDelta::hours(36);
 
@@ -136,8 +139,26 @@ pub async fn by_url(pool: &PgPool, s: Scope<'_>, url: &str) -> Result<Option<Ite
     .await?)
 }
 
+/// Marks a page as seen before its delivery, so that no run that started earlier removes it, and
+/// waits for a removal that is under way ([`lock_for_removal`]). Whether the page is known.
+pub async fn touch(pool: &PgPool, s: Scope<'_>, item_key: &str) -> Result<bool> {
+    let n = sqlx::query(
+        "UPDATE source_items SET seen_at = now()
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(item_key)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n > 0)
+}
+
 /// Stores page `p` as delivered to `document`. A delivery of older content that finishes late
-/// does not overwrite a newer one.
+/// does not overwrite a newer one. `known`: what [`touch`] answered before the delivery. `false`,
+/// and nothing stored, when a known page was removed since: its document may be gone with it.
 pub async fn record(
     pool: &PgPool,
     s: Scope<'_>,
@@ -145,7 +166,24 @@ pub async fn record(
     title: Option<&str>,
     options: &Value,
     document: Uuid,
-) -> Result<()> {
+    known: bool,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    if known {
+        let there: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM source_items
+             WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4 FOR UPDATE",
+        )
+        .bind(s.tenant)
+        .bind(s.store_id)
+        .bind(s.source_id)
+        .bind(&p.item_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if there.is_none() {
+            return Ok(false);
+        }
+    }
     sqlx::query(
         "INSERT INTO source_items
            (tenant, store_id, source_id, item_key, document_id, url, fingerprint, options,
@@ -171,9 +209,73 @@ pub async fn record(
     .bind(title)
     .bind(p.job_id)
     .bind(p.fetched_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Notes that `walk` runs now. A walk that has not for [`WALK_ACTIVE_DAYS`] claims no page.
+pub async fn walk_runs(pool: &PgPool, s: Scope<'_>, walk: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO source_walks (tenant, store_id, source_id, walk) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (tenant, store_id, source_id, walk) DO UPDATE SET last_run_at = now()",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(walk)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Which of the pages at `urls` are known: their item keys.
+pub async fn known_among(pool: &PgPool, s: Scope<'_>, urls: &[String]) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT item_key FROM source_items
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3
+           AND (url = ANY($4) OR item_key = ANY($4))
+         ORDER BY item_key",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(urls)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The item keys of pages that `parent`'s walk did not find and no active walk claims: delivered
+/// before walks were recorded, or found only by one that no longer runs. At most `limit`, those
+/// asked for longest ago first.
+pub async fn unclaimed(
+    pool: &PgPool,
+    s: Scope<'_>,
+    parent: &Job,
+    found: &[String],
+    limit: i64,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT i.item_key FROM source_items i
+         WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3 AND i.seen_at < $4
+           AND i.url <> ALL($5) AND i.item_key <> ALL($5)
+           AND NOT EXISTS (
+             SELECT 1 FROM source_walks w
+             WHERE w.tenant = $1 AND w.store_id = $2 AND w.source_id = $3 AND w.walk = ANY(i.walks)
+               AND w.last_run_at > now() - make_interval(days => $6))
+         ORDER BY i.asked_at NULLS FIRST, i.item_key
+         LIMIT $7",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(parent.created_at)
+    .bind(found)
+    .bind(WALK_ACTIVE_DAYS)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// The pages of `parent`'s run whose child was answered 404 / 410.
@@ -198,8 +300,10 @@ pub struct Known {
     pub remove: bool,
 }
 
-/// The pages this walk (or a run before walks were recorded) knew when `parent` started, and which
-/// of them are gone. A page delivered since `parent` started, by any run, is not.
+/// The pages known when `parent` started that its walk covers (it found them, now or before) or
+/// that are gone, and which of them to remove: gone, or missing from a `complete` walk and found by
+/// no other. A page delivered since `parent` started, by any run, is not removed. A page this walk
+/// says nothing about is left out: it must not make a large removal look small.
 pub async fn known(
     pool: &PgPool,
     s: Scope<'_>,
@@ -208,18 +312,18 @@ pub async fn known(
     gone: &HashSet<String>,
     complete: bool,
 ) -> Result<Vec<Known>> {
-    // An address that is gone may have redirected to a page that is still there.
+    // An address that is gone may have redirected to a page that is still there: only the page's
+    // own address is evidence.
     let found = end.found.iter().map(String::as_str);
     let live: Vec<&str> = found.filter(|u| !gone.contains(*u)).collect();
     let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
     Ok(sqlx::query_as(
         "SELECT item_key, seen_at < $5 AND (gone OR ($8 AND missing AND walks = ARRAY[$4])) AS remove
-         FROM (SELECT item_key, seen_at, walks,
-                      item_key = ANY($6) OR (url = ANY($6) AND item_key <> ALL($7)) AS gone,
+         FROM (SELECT item_key, seen_at, walks, item_key = ANY($6) AS gone,
                       url <> ALL($7) AND item_key <> ALL($7) AS missing
                FROM source_items
                WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND first_seen_at < $5) i
-         WHERE gone OR walks = '{}' OR $4 = ANY(walks)
+         WHERE gone OR NOT missing OR $4 = ANY(walks)
          ORDER BY item_key",
     )
     .bind(s.tenant)
@@ -234,53 +338,117 @@ pub async fn known(
     .await?)
 }
 
-/// Forgets a page strata no longer has, unless it was delivered again since `before`.
-pub async fn forget(
+/// Locks a page for its removal by `parent`'s run: until the transaction ends, no delivery of the
+/// page starts ([`touch`]) or is recorded ([`record`]). `None` when it must stay: a run delivered
+/// it since `parent` started, or a newer run found it and has not delivered it (yet).
+pub async fn lock_for_removal(
     pool: &PgPool,
     s: Scope<'_>,
+    parent: &Job,
     item_key: &str,
-    before: DateTime<Utc>,
-) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM source_items
-         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4 AND seen_at < $5",
+) -> Result<Option<Transaction<'static, Postgres>>> {
+    let mut tx = pool.begin().await?;
+    let locked: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM source_items i
+         WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3 AND i.item_key = $4
+           AND i.seen_at < $5
+           AND NOT EXISTS (
+             SELECT 1 FROM ingest_jobs c
+             WHERE c.tenant = $1 AND c.store_id = $2 AND c.created_at > $5
+               AND c.status IN ('queued','running','failed','rejected','cancelling','cancelled')
+               AND c.meta->>'source_id' = $3 AND c.source->>'kind' = 'url'
+               AND c.source->>'url' IN (i.url, i.item_key)
+               AND c.parent_job_id IS DISTINCT FROM $6)
+         FOR UPDATE OF i",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
     .bind(item_key)
-    .bind(before)
-    .execute(pool)
+    .bind(parent.created_at)
+    .bind(parent.id)
+    .fetch_optional(&mut *tx)
     .await?;
+    Ok(locked.map(|_| tx))
+}
+
+/// Forgets a page strata no longer has and ends its removal.
+pub async fn forget(
+    mut tx: Transaction<'static, Postgres>,
+    s: Scope<'_>,
+    item_key: &str,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM source_items
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(item_key)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-/// The end of `parent`'s walk, after its removals: the walk is recorded on the pages it found.
-/// `settled` (complete and not held): it no longer finds the others, which other walks still do.
-/// Otherwise `parent` keeps the documents of all known pages in its `document_ids`: a caller that
-/// deletes what a run did not deliver then deletes none of them. Returns how many were kept that
-/// way.
+/// What a run leaves in place without having delivered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct Left {
+    /// Documents of known pages that no child of the run delivered.
+    pub documents: i64,
+    /// Pages no active walk claims.
+    pub unclaimed: i64,
+    /// Pages only other walks claim.
+    pub other_walks: i64,
+}
+
+/// The end of `parent`'s walk, after its removals: the walk is recorded on the pages it found, and
+/// on those it asked for directly and got, in place of walks that no longer run. `settled`
+/// (complete and not held): it no longer finds the others, which other walks still do. `parent`
+/// gets the documents of all known pages its children did not deliver in its `document_ids`: a
+/// caller that deletes what a run did not name then deletes none of them.
 pub async fn finish_walk(
     pool: &PgPool,
     s: Scope<'_>,
     parent: &Job,
     end: &WalkEnd,
     settled: bool,
-) -> Result<u64> {
+) -> Result<Left> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "UPDATE source_items SET walks = array_append(walks, $4)
-         WHERE tenant = $1 AND store_id = $2 AND source_id = $3
-           AND (url = ANY($5) OR item_key = ANY($5)) AND $4 <> ALL(walks)",
+        "UPDATE source_items i
+         SET walks = ARRAY(
+           SELECT DISTINCT c.walk FROM unnest(array_append(i.walks, $4)) AS c (walk)
+           WHERE c.walk = $4 OR EXISTS (
+             SELECT 1 FROM source_walks w
+             WHERE w.tenant = $1 AND w.store_id = $2 AND w.source_id = $3 AND w.walk = c.walk
+               AND w.last_run_at > now() - make_interval(days => $8)))
+         WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3
+           AND (i.url = ANY($5) OR i.item_key = ANY($5)
+                OR (i.item_key = ANY($6) AND i.seen_at >= $7))",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
     .bind(&end.walk)
     .bind(&end.found)
+    .bind(&end.asked)
+    .bind(parent.created_at)
+    .bind(WALK_ACTIVE_DAYS)
     .execute(&mut *tx)
     .await?;
-    let kept = if settled {
+    sqlx::query(
+        "UPDATE source_items SET asked_at = now()
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = ANY($4)",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(&end.asked)
+    .execute(&mut *tx)
+    .await?;
+    if settled {
         sqlx::query(
             "UPDATE source_items SET walks = array_remove(walks, $4)
              WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND $4 = ANY(walks)
@@ -295,29 +463,50 @@ pub async fn finish_walk(
         .bind(parent.created_at)
         .execute(&mut *tx)
         .await?;
-        0
-    } else {
-        let kept: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT document_id FROM source_items
-             WHERE tenant = $1 AND store_id = $2 AND source_id = $3 ORDER BY document_id",
-        )
-        .bind(s.tenant)
-        .bind(s.store_id)
-        .bind(s.source_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE ingest_jobs SET document_ids = $2, updated_at = now()
-             WHERE id = $1 AND status IN ('queued','running')",
-        )
-        .bind(parent.id)
-        .bind(&kept)
-        .execute(&mut *tx)
-        .await?;
-        kept.len() as u64
-    };
+    }
+    let documents: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT document_id FROM source_items
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3
+           AND document_id NOT IN (
+             SELECT unnest(document_ids) FROM ingest_jobs WHERE parent_job_id = $4)
+         ORDER BY document_id",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(parent.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE ingest_jobs SET document_ids = $2, updated_at = now()
+         WHERE id = $1 AND status IN ('queued','running')",
+    )
+    .bind(parent.id)
+    .bind(&documents)
+    .execute(&mut *tx)
+    .await?;
+    let left: Left = sqlx::query_as(
+        "SELECT $5::bigint AS documents,
+                count(*) FILTER (WHERE NOT claimed) AS unclaimed,
+                count(*) FILTER (WHERE claimed AND $4 <> ALL(walks)) AS other_walks
+         FROM (SELECT i.walks, EXISTS (
+                 SELECT 1 FROM source_walks w
+                 WHERE w.tenant = $1 AND w.store_id = $2 AND w.source_id = $3
+                   AND w.walk = ANY(i.walks)
+                   AND w.last_run_at > now() - make_interval(days => $6)) AS claimed
+               FROM source_items i
+               WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3) i",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(&end.walk)
+    .bind(documents.len() as i64)
+    .bind(WALK_ACTIVE_DAYS)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(kept)
+    Ok(left)
 }
 
 #[cfg(test)]

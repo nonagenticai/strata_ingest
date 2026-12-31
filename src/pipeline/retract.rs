@@ -4,14 +4,19 @@
 //!
 //! - Gone: a page whose child was answered 404 / 410, and, after a complete walk, a page that this
 //!   walk found before, did not find now, and that no other walk of the source finds.
+//! - A page no active walk claims (delivered before walks were recorded, or found only by a walk
+//!   that no longer runs) is never absent. Discover asks for it directly: 404 / 410 removes it, a
+//!   good answer makes it a page of this walk, anything else leaves it.
 //! - A run that would remove too many of the pages it knows (`Limits::max_removal_percent`, more
 //!   than [`REMOVAL_ALWAYS_ALLOWED`]) is held: it removes nothing and says so in its output and in
 //!   the job's `meta.held`. A run with `accept_removals` is never held.
 //! - A page is forgotten only after strata confirmed. A page strata refuses does not stop the
 //!   others; the step then fails, and its retry finds only what is left. Repeating it is harmless:
 //!   strata answers the same for a document that is already gone.
-//! - After a walk that was incomplete or held, the parent keeps the documents of all known pages in
-//!   its `document_ids`, so a caller that deletes what a run did not name deletes none of them.
+//! - Each page is checked again, under a lock that its delivery respects, right before its removal:
+//!   one that another run delivered or found meanwhile stays.
+//! - The parent has the documents of all known pages its children did not deliver in its
+//!   `document_ids`, so a caller that deletes what a run did not name deletes none of them.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,10 +40,14 @@ pub struct WalkEnd {
     pub walk: String,
     /// Every page was opened, or is in `gone`.
     pub complete: bool,
-    /// The URLs found, as asked for and after redirects.
+    /// The URLs found, as asked for and after redirects, and the known pages linked from beyond a
+    /// crawl's depth.
     pub found: Vec<String>,
     /// Those that answered 404 / 410 to the walk; their children ask again.
     pub gone: Vec<String>,
+    /// The item keys asked for directly (`source_items::unclaimed`).
+    #[serde(default)]
+    pub asked: Vec<String>,
 }
 
 /// Whether removing `remove` of `known` pages needs the caller's consent.
@@ -91,13 +100,20 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     } else {
         let mut failed: Vec<IngestError> = vec![];
         for key in &remove {
+            let Some(lock) = source_items::lock_for_removal(&ctx.pool, scope, &parent, key)
+                .await
+                .map_err(internal)?
+            else {
+                tracing::info!(job = %parent.id, item = %key, "page found by a newer run: kept");
+                continue;
+            };
             match ctx
                 .strata
                 .delete_item(parent.tenant, parent.store_id, scope.source_id, key)
                 .await
             {
                 Ok(()) => {
-                    source_items::forget(&ctx.pool, scope, key, parent.created_at)
+                    source_items::forget(lock, scope, key)
                         .await
                         .map_err(internal)?;
                     removed += 1;
@@ -112,16 +128,24 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             return Err(removal_failed(&failed, remove.len()));
         }
     }
-    let kept = source_items::finish_walk(&ctx.pool, scope, &parent, &end, complete && !held)
+    let left = source_items::finish_walk(&ctx.pool, scope, &parent, &end, complete && !held)
         .await
         .map_err(internal)?;
+    if left.unclaimed + left.other_walks > 0 {
+        let kept = json!({ "kept": {
+            "unclaimed": left.unclaimed, "other_walks": left.other_walks,
+        }});
+        steps::merge_job_meta(&ctx.pool, step, &kept)
+            .await
+            .map_err(internal)?;
+    }
     let output = json!({
         "complete": complete,
         "known": known.len(),
         "to_remove": remove.len(),
         "removed": removed,
         "held": held,
-        "kept_documents": kept,
+        "kept_documents": left.documents,
     });
     Ok((
         StepOutput {
