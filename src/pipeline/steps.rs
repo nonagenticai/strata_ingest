@@ -2747,11 +2747,11 @@ async fn rejoin(
     ctx: &Ctx,
     job: &Job,
     (scope, page): (Scope<'_>, &Pending),
-    document: Uuid,
+    document: uuid::Uuid,
     run: Option<&Run>,
     source: &str,
     origin: &Origin<'_>,
-) -> Result<Option<Uuid>, StepError> {
+) -> Result<Option<uuid::Uuid>, StepError> {
     let key = &page.item_key;
     let item = source_items::by_key(&ctx.pool, scope, key)
         .await
