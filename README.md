@@ -115,8 +115,13 @@ with `source_id`, else `400`) is the caller's sync run: kept in `meta.source_run
 `source_run`, so `DELETE /api/sources/{source_id}/documents?except_run=<run>` on strata_rag keeps this run's documents
 and removes the source's older ones. A job without one sends none. When runs overlap, a page is of the run that started
 last (one that failed or was cancelled aside), and its text is the one read last: a run that finds a later text already
-delivered delivers that text again, with its own run, or its own text when the job of the later one was deleted. A
-completed job's `document_ids` lists every document it produced, dedup hits (`existing`) included.
+delivered delivers that text again, with its own run, or its own text when the jobs that hold the later one were
+deleted. **Do not use `except_run` for runs that overlap**: a document has one run, so of two overlapping runs one does not
+have all its pages, and when the later one fails or is cancelled after an earlier one delivered, `except_run=<the earlier>`
+deletes pages that are still there. ingest cannot prevent that: it does not see when a caller deletes. Use `except_run`
+only when no other run of the source was open at any time between this run's start and the deletion. Otherwise leave
+the removal to the crawl or sitemap itself (`retract`, below), which checks each page, and approve what it left by name
+(`/api/ingest/jobs/{id}/removals`). A completed job's `document_ids` lists every document it produced, dedup hits (`existing`) included.
 
 ### Platform-knowledge document fields (`topic_keys`, `supersedes`, `provenance`)
 Every job kind takes three optional per-document fields and forwards them to strata_rag's JSON ingest

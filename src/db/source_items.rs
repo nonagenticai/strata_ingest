@@ -249,7 +249,8 @@ pub async fn record(pool: &PgPool, s: Scope<'_>, p: &Pending, d: Delivery<'_>) -
 
 /// The run a page's document keeps although `run` delivers it: one that started later. The caller
 /// may delete the documents of all other runs when that one ends, and this page is one of its own.
-/// Not when that run failed or was cancelled: nobody takes over its result.
+/// Not when that run failed or was cancelled: nobody takes over its result. Nor when its job is
+/// deleted: whoever did that needs it no more, whatever became of it.
 pub async fn later_run(
     pool: &PgPool,
     s: Scope<'_>,
@@ -260,11 +261,11 @@ pub async fn later_run(
         "SELECT i.source_run AS name, i.run_at AS at FROM source_items i
          WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3 AND i.item_key = $4
            AND i.source_run <> $5 AND i.run_at > $6
-           AND coalesce((
-                 SELECT bool_or(j.status NOT IN ('failed','rejected','cancelling','cancelled'))
-                 FROM ingest_jobs j
+           AND EXISTS (
+                 SELECT 1 FROM ingest_jobs j
                  WHERE j.tenant = $1 AND j.store_id = $2 AND j.meta->>'source_id' = $3
-                   AND j.meta->>'source_run' = i.source_run AND j.parent_job_id IS NULL), true)",
+                   AND j.meta->>'source_run' = i.source_run AND j.parent_job_id IS NULL
+                   AND j.status IN ('queued','running','completed'))",
     )
     .bind(s.tenant)
     .bind(s.store_id)
@@ -272,6 +273,37 @@ pub async fn later_run(
     .bind(item_key)
     .bind(&run.name)
     .bind(run.at)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The job that has the text `item` was last delivered with as artefact `name`: the one that built
+/// it or, when that is deleted, one that delivered the page unchanged since and keeps a copy.
+pub async fn holder(
+    pool: &PgPool,
+    s: Scope<'_>,
+    item: &Item,
+    document: Uuid,
+    name: &str,
+) -> Result<Option<Uuid>> {
+    if item.job_id.is_some() {
+        return Ok(item.job_id);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT j.id FROM ingest_jobs j
+         WHERE j.tenant = $1 AND j.store_id = $2 AND j.meta->>'source_id' = $3
+           AND j.document_ids @> ARRAY[$4] AND j.meta->'item'->>'fingerprint' = $5
+           AND j.options = $6 AND j.status <> 'deleting'
+           AND EXISTS (SELECT 1 FROM ingest_artifacts WHERE job_id = j.id AND key = $7)
+         ORDER BY j.created_at DESC LIMIT 1",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(document)
+    .bind(&item.fingerprint)
+    .bind(&item.options)
+    .bind(name)
     .fetch_optional(pool)
     .await?)
 }

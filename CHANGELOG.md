@@ -23,7 +23,7 @@ All notable changes to this project are documented here. The format follows
 - The parent's `document_ids` hold the documents of all known pages its children did not deliver, after every run.
 
 ### Fixed
-- A run that read a page earlier than another one no longer replaces the newer text when it delivers later. The document gets the run all the same, so `except_run` does not delete it, and an older run no longer takes a document from a newer one.
+- A run that read a page earlier than another one no longer replaces the newer text when it delivers later. The document gets the run all the same, so `except_run` does not delete it, and an older run no longer takes a document from a newer one. For runs that overlap `except_run` is still not safe (README).
 - The database pool grows with `WORKERS`: with 16 or more, workers that were delivering could wait for each other's connections.
 - Two overlapping runs of a source no longer remove a page the other one delivered or found.
 - A page that could not be opened, or a nested sitemap that was refused, no longer counts as a complete walk, after which the pages behind it were taken for gone.

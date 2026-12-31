@@ -4026,18 +4026,48 @@ async fn an_older_run_takes_no_page_from_a_newer_one() {
     }
 }
 
-/// Nobody takes over the result of a cancelled run, so a page does not stay with it.
+/// Nobody takes over the result of a cancelled or deleted run, so a page does not stay with it.
 #[tokio::test]
-async fn a_page_leaves_a_later_run_that_was_cancelled() {
+async fn a_page_leaves_a_later_run_that_was_cancelled_or_deleted() {
+    for end in [
+        "UPDATE ingest_jobs SET status = 'cancelled' WHERE id = $1",
+        "UPDATE ingest_jobs SET status = 'deleting', deleting_from = 'failed',
+                deleting_since = now() WHERE id = $1",
+        "DELETE FROM ingest_jobs WHERE id = $1 OR parent_job_id = $1",
+    ] {
+        let e = env(star(&["/a"]), 1).await;
+        e.sync(&run_body("run-1")).await;
+        let older = e.paused(&run_body("run-2")).await;
+        let (later, _) = e.sync(&run_body("run-3")).await;
+        assert_eq!(e.left_after("run-3"), hub(&["/", "/a"]));
+        sqlx::query(end)
+            .bind(later)
+            .execute(&e.db.pool)
+            .await
+            .unwrap();
+        e.resume(older).await;
+        assert_eq!(e.left_after("run-2"), hub(&["/", "/a"]), "{end}");
+    }
+}
+
+/// The job that built the later state is deleted; one that found it unchanged has a copy.
+#[tokio::test]
+async fn a_later_text_outlives_the_job_that_built_it() {
     let e = env(star(&["/a"]), 1).await;
-    e.sync(&run_body("run-1")).await;
+    e.rewrite("/a", "The first text.");
+    let (built, _) = e.sync(&run_body("run-1")).await;
     let older = e.paused(&run_body("run-2")).await;
-    let (cancelled, _) = e.sync(&run_body("run-3")).await;
-    sqlx::query("UPDATE ingest_jobs SET status = 'cancelled' WHERE id = $1")
-        .bind(cancelled)
+    e.rewrite("/a", "The second text.");
+    let newest = e.discovered(&run_body("run-3")).await;
+    e.rewrite("/a", "The first text.");
+    e.resume(older).await;
+    sqlx::query("DELETE FROM ingest_jobs WHERE id = $1 OR parent_job_id = $1")
+        .bind(built)
         .execute(&e.db.pool)
         .await
         .unwrap();
-    e.resume(older).await;
-    assert_eq!(e.left_after("run-2"), hub(&["/", "/a"]));
+    e.release().await;
+    assert_eq!(e.run_to_end(newest).await["status"], "completed");
+    assert!(e.says("/a", "first"), "the older text came back");
+    assert_eq!(e.left_after("run-3"), hub(&["/", "/a"]));
 }

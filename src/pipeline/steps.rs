@@ -2741,7 +2741,7 @@ fn removed_meanwhile(page: &Pending) -> StepError {
 
 /// Another run delivered a later state of `page` as `document`. The page is of `run` all the same,
 /// whose caller may delete every document that does not carry it: the later text is delivered again
-/// with this run. Returns its document. `None` when that text is lost (its job was deleted): then
+/// with this run. Returns its document. `None` when that text is lost (its jobs were deleted): then
 /// this run's own state is to be delivered.
 async fn rejoin(
     ctx: &Ctx,
@@ -2760,8 +2760,11 @@ async fn rejoin(
     let Some(run) = run.filter(|r| item.source_run.as_ref() != Some(&r.name)) else {
         return Ok(Some(document));
     };
-    let text = match item.job_id {
-        Some(built_by) => artifacts::get(&ctx.pool, built_by, BUNDLE_ARTIFACT)
+    let holder = source_items::holder(&ctx.pool, scope, &item, document, BUNDLE_ARTIFACT)
+        .await
+        .map_err(internal)?;
+    let text = match holder {
+        Some(job) => artifacts::get(&ctx.pool, job, BUNDLE_ARTIFACT)
             .await
             .map_err(internal)?,
         None => None,
