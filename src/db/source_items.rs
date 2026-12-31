@@ -20,9 +20,9 @@ use crate::pipeline::retract::WalkEnd;
 pub const MAX_ITEM_KEY_CHARS: usize = 2000;
 /// How long a sitemap's unchanged `<lastmod>` is believed before the page is read again.
 pub const LASTMOD_TRUST: TimeDelta = TimeDelta::days(7);
-/// How long a walk that does not run still claims the pages it found: longer than a quarter, so a
-/// job that runs that rarely is not taken for one that was replaced.
-pub const WALK_ACTIVE_DAYS: i32 = 100;
+/// How long the answer of a page that was asked for directly holds, and how long a page of another
+/// walk goes undelivered before it is asked for.
+pub const ASK_AGAIN_DAYS: i32 = 7;
 /// A date without a time ends at a different moment per time zone.
 const DATE_SLACK: TimeDelta = TimeDelta::hours(36);
 
@@ -55,6 +55,7 @@ pub struct Item {
     pub title: Option<String>,
     pub job_id: Option<Uuid>,
     pub fetched_at: DateTime<Utc>,
+    pub signed_in: Option<bool>,
 }
 
 /// A page being delivered: a url job's `meta.item`, stored by [`record`] once strata has it.
@@ -67,6 +68,9 @@ pub struct Pending {
     /// The job holding the bundle and figures (an unchanged page's earlier job).
     pub job_id: Uuid,
     pub fetched_at: DateTime<Utc>,
+    /// Read with a credential.
+    #[serde(default)]
+    pub signed_in: Option<bool>,
 }
 
 /// A page's item key: its final URL without the fragment.
@@ -111,7 +115,7 @@ fn settled_at(lastmod: &str) -> Option<DateTime<Utc>> {
 /// The page with this item key.
 pub async fn by_key(pool: &PgPool, s: Scope<'_>, item_key: &str) -> Result<Option<Item>> {
     Ok(sqlx::query_as(
-        "SELECT item_key, fingerprint, options, lastmod, title, job_id, fetched_at
+        "SELECT item_key, fingerprint, options, lastmod, title, job_id, fetched_at, signed_in
          FROM source_items
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4",
     )
@@ -126,7 +130,7 @@ pub async fn by_key(pool: &PgPool, s: Scope<'_>, item_key: &str) -> Result<Optio
 /// The page last delivered for this requested URL.
 pub async fn by_url(pool: &PgPool, s: Scope<'_>, url: &str) -> Result<Option<Item>> {
     Ok(sqlx::query_as(
-        "SELECT item_key, fingerprint, options, lastmod, title, job_id, fetched_at
+        "SELECT item_key, fingerprint, options, lastmod, title, job_id, fetched_at, signed_in
          FROM source_items
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND url = $4
          ORDER BY fetched_at DESC LIMIT 1",
@@ -187,14 +191,14 @@ pub async fn record(
     sqlx::query(
         "INSERT INTO source_items
            (tenant, store_id, source_id, item_key, document_id, url, fingerprint, options,
-            lastmod, title, job_id, fetched_at)
+            lastmod, title, job_id, fetched_at, signed_in)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                 (SELECT id FROM ingest_jobs WHERE id = $11), $12)
+                 (SELECT id FROM ingest_jobs WHERE id = $11), $12, $13)
          ON CONFLICT (tenant, store_id, source_id, item_key) DO UPDATE SET
            document_id = EXCLUDED.document_id, url = EXCLUDED.url,
            fingerprint = EXCLUDED.fingerprint, options = EXCLUDED.options,
            lastmod = EXCLUDED.lastmod, title = EXCLUDED.title, job_id = EXCLUDED.job_id,
-           fetched_at = EXCLUDED.fetched_at, seen_at = now()
+           fetched_at = EXCLUDED.fetched_at, signed_in = EXCLUDED.signed_in, seen_at = now()
          WHERE source_items.fetched_at <= EXCLUDED.fetched_at",
     )
     .bind(s.tenant)
@@ -209,25 +213,11 @@ pub async fn record(
     .bind(title)
     .bind(p.job_id)
     .bind(p.fetched_at)
+    .bind(p.signed_in)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(true)
-}
-
-/// Notes that `walk` runs now. A walk that has not for [`WALK_ACTIVE_DAYS`] claims no page.
-pub async fn walk_runs(pool: &PgPool, s: Scope<'_>, walk: &str) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO source_walks (tenant, store_id, source_id, walk) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (tenant, store_id, source_id, walk) DO UPDATE SET last_run_at = now()",
-    )
-    .bind(s.tenant)
-    .bind(s.store_id)
-    .bind(s.source_id)
-    .bind(walk)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Which of the pages at `urls` are known: their item keys.
@@ -246,42 +236,53 @@ pub async fn known_among(pool: &PgPool, s: Scope<'_>, urls: &[String]) -> Result
     .await?)
 }
 
-/// The item keys of pages that `parent`'s walk did not find and no active walk claims: delivered
-/// before walks were recorded, or found only by one that no longer runs. At most `limit`, those
-/// asked for longest ago first.
-pub async fn unclaimed(
+/// The item keys of pages that `parent`'s walk did not find and will not judge by their absence, to
+/// be asked for directly: no walk claims them, only other walks do and none delivered them lately,
+/// or the address they were found at is `gone` (it redirected to them). Only pages last read
+/// without a credential: to a reader without the right one, many sites deny that a page exists.
+/// None is asked for twice in [`ASK_AGAIN_DAYS`]; at most `limit`, the longest unasked first.
+pub async fn to_ask(
     pool: &PgPool,
     s: Scope<'_>,
     parent: &Job,
-    found: &[String],
+    end: &WalkEnd,
     limit: i64,
 ) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT i.item_key FROM source_items i
-         WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3 AND i.seen_at < $4
-           AND i.url <> ALL($5) AND i.item_key <> ALL($5)
-           AND NOT EXISTS (
-             SELECT 1 FROM source_walks w
-             WHERE w.tenant = $1 AND w.store_id = $2 AND w.source_id = $3 AND w.walk = ANY(i.walks)
-               AND w.last_run_at > now() - make_interval(days => $6))
-         ORDER BY i.asked_at NULLS FIRST, i.item_key
-         LIMIT $7",
+        "SELECT item_key FROM source_items
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND seen_at < $4
+           AND signed_in IS FALSE AND item_key <> ALL($5)
+           AND (asked_at IS NULL OR asked_at < now() - make_interval(days => $8))
+           AND (walks = '{}' OR url = ANY($6)
+                OR ($7 <> ALL(walks) AND seen_at < now() - make_interval(days => $8)))
+         ORDER BY asked_at NULLS FIRST, item_key
+         LIMIT $9",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
     .bind(parent.created_at)
-    .bind(found)
-    .bind(WALK_ACTIVE_DAYS)
+    .bind(&end.found)
+    .bind(&end.gone)
+    .bind(&end.walk)
+    .bind(ASK_AGAIN_DAYS)
     .bind(limit)
     .fetch_all(pool)
     .await?)
 }
 
+/// The addresses of a run that answered 404 / 410.
+#[derive(Debug, Default)]
+pub struct Gone {
+    pub all: HashSet<String>,
+    /// Those asked for without a credential.
+    pub public: Vec<String>,
+}
+
 /// The pages of `parent`'s run whose child was answered 404 / 410.
-pub async fn gone_children(pool: &PgPool, parent: &Job) -> Result<HashSet<String>> {
-    let urls: Vec<String> = sqlx::query_scalar(
-        "SELECT j.source->>'url' FROM ingest_jobs j
+pub async fn gone_children(pool: &PgPool, parent: &Job) -> Result<Gone> {
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT j.source->>'url', j.source ? 'auth' FROM ingest_jobs j
          JOIN ingest_steps s ON s.job_id = j.id AND s.kind = 'acquire' AND s.status = 'completed'
          WHERE j.parent_job_id = $1 AND j.tenant = $2 AND s.output->>'gone' = 'true'",
     )
@@ -289,7 +290,32 @@ pub async fn gone_children(pool: &PgPool, parent: &Job) -> Result<HashSet<String
     .bind(parent.tenant)
     .fetch_all(pool)
     .await?;
-    Ok(urls.into_iter().collect())
+    let mut gone = Gone::default();
+    for (url, signed_in) in rows {
+        if !signed_in {
+            gone.public.push(url.clone());
+        }
+        gone.all.insert(url);
+    }
+    Ok(gone)
+}
+
+/// The addresses a walk found that are not gone.
+fn live<'a>(end: &'a WalkEnd, gone: &Gone) -> Vec<&'a str> {
+    let found = end.found.iter().map(String::as_str);
+    found.filter(|u| !gone.all.contains(*u)).collect()
+}
+
+/// Whether `parent`'s run delivered no document although none of its children failed.
+pub async fn delivered_nothing(pool: &PgPool, parent: &Job) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+           SELECT 1 FROM ingest_jobs
+           WHERE parent_job_id = $1 AND (status <> 'completed' OR cardinality(document_ids) > 0))",
+    )
+    .bind(parent.id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// A page known before the run.
@@ -302,25 +328,28 @@ pub struct Known {
 
 /// The pages known when `parent` started that its walk covers (it found them, now or before) or
 /// that are gone, and which of them to remove: gone, or missing from a `complete` walk and found by
-/// no other. A page delivered since `parent` started, by any run, is not removed. A page this walk
+/// no other. A 404 counts when the page was read without a credential, last time and now, or with
+/// one both times and is this walk's alone; any other reader may be refused a page that is there,
+/// which is then neither gone nor missing. A page delivered since `parent` started, by any run, is not removed. A page this walk
 /// says nothing about is left out: it must not make a large removal look small.
 pub async fn known(
     pool: &PgPool,
     s: Scope<'_>,
     parent: &Job,
     end: &WalkEnd,
-    gone: &HashSet<String>,
+    gone: &Gone,
     complete: bool,
 ) -> Result<Vec<Known>> {
     // An address that is gone may have redirected to a page that is still there: only the page's
     // own address is evidence.
-    let found = end.found.iter().map(String::as_str);
-    let live: Vec<&str> = found.filter(|u| !gone.contains(*u)).collect();
-    let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+    let all: Vec<&str> = gone.all.iter().map(String::as_str).collect();
     Ok(sqlx::query_as(
         "SELECT item_key, seen_at < $5 AND (gone OR ($8 AND missing AND walks = ARRAY[$4])) AS remove
-         FROM (SELECT item_key, seen_at, walks, item_key = ANY($6) AS gone,
-                      url <> ALL($7) AND item_key <> ALL($7) AS missing
+         FROM (SELECT item_key, seen_at, walks,
+                      item_key = ANY($6) AND CASE WHEN item_key = ANY($9)
+                        THEN signed_in IS FALSE
+                        ELSE signed_in IS TRUE AND walks = ARRAY[$4] END AS gone,
+                      url <> ALL($7) AND item_key <> ALL($7) AND item_key <> ALL($6) AS missing
                FROM source_items
                WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND first_seen_at < $5) i
          WHERE gone OR NOT missing OR $4 = ANY(walks)
@@ -331,9 +360,10 @@ pub async fn known(
     .bind(s.source_id)
     .bind(&end.walk)
     .bind(parent.created_at)
-    .bind(gone)
-    .bind(live)
+    .bind(all)
+    .bind(live(end, gone))
     .bind(complete)
+    .bind(&gone.public)
     .fetch_all(pool)
     .await?)
 }
@@ -397,73 +427,70 @@ pub async fn forget(
 pub struct Left {
     /// Documents of known pages that no child of the run delivered.
     pub documents: i64,
-    /// Pages no active walk claims.
+    /// Pages no walk claims.
     pub unclaimed: i64,
     /// Pages only other walks claim.
     pub other_walks: i64,
 }
 
-/// The end of `parent`'s walk, after its removals: the walk is recorded on the pages it found, and
-/// on those it asked for directly and got, in place of walks that no longer run. `settled`
-/// (complete and not held): it no longer finds the others, which other walks still do. `parent`
-/// gets the documents of all known pages its children did not deliver in its `document_ids`: a
-/// caller that deletes what a run did not name then deletes none of them.
+/// The end of `parent`'s walk, after its removals. The walk is recorded on the pages it found, and
+/// on no other: that a page answers does not make it a page of this walk. It gives up a page that
+/// is `gone` for it when others claim it too or it can be asked for without a credential
+/// ([`to_ask`]), and, `settled` (complete and not held), a missing page that others claim too. `parent` gets the documents of all known pages its children did not deliver in
+/// its `document_ids`: a caller that deletes what a run did not name then deletes none of them.
 pub async fn finish_walk(
     pool: &PgPool,
     s: Scope<'_>,
     parent: &Job,
     end: &WalkEnd,
+    gone: &Gone,
     settled: bool,
 ) -> Result<Left> {
+    let live = live(end, gone);
+    let all: Vec<&str> = gone.all.iter().map(String::as_str).collect();
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "UPDATE source_items i
-         SET walks = ARRAY(
-           SELECT DISTINCT c.walk FROM unnest(array_append(i.walks, $4)) AS c (walk)
-           WHERE c.walk = $4 OR EXISTS (
-             SELECT 1 FROM source_walks w
-             WHERE w.tenant = $1 AND w.store_id = $2 AND w.source_id = $3 AND w.walk = c.walk
-               AND w.last_run_at > now() - make_interval(days => $8)))
-         WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3
-           AND (i.url = ANY($5) OR i.item_key = ANY($5)
-                OR (i.item_key = ANY($6) AND i.seen_at >= $7))",
+        "UPDATE source_items SET walks = array_append(walks, $4)
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3
+           AND (url = ANY($5) OR item_key = ANY($5)) AND $4 <> ALL(walks)",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
     .bind(&end.walk)
-    .bind(&end.found)
-    .bind(&end.asked)
-    .bind(parent.created_at)
-    .bind(WALK_ACTIVE_DAYS)
+    .bind(&live)
     .execute(&mut *tx)
     .await?;
+    // One that is gone but was held is asked for again by the run that accepts the removals.
     sqlx::query(
         "UPDATE source_items SET asked_at = now()
-         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = ANY($4)",
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3
+           AND item_key = ANY($4) AND item_key <> ALL($5)",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
     .bind(&end.asked)
+    .bind(&all)
     .execute(&mut *tx)
     .await?;
-    if settled {
-        sqlx::query(
-            "UPDATE source_items SET walks = array_remove(walks, $4)
-             WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND $4 = ANY(walks)
-               AND cardinality(walks) > 1
-               AND url <> ALL($5) AND item_key <> ALL($5) AND seen_at < $6",
-        )
-        .bind(s.tenant)
-        .bind(s.store_id)
-        .bind(s.source_id)
-        .bind(&end.walk)
-        .bind(&end.found)
-        .bind(parent.created_at)
-        .execute(&mut *tx)
-        .await?;
-    }
+    sqlx::query(
+        "UPDATE source_items SET walks = array_remove(walks, $4)
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND $4 = ANY(walks)
+           AND seen_at < $6
+           AND ((item_key = ANY($7) AND (cardinality(walks) > 1 OR signed_in IS FALSE))
+                OR ($8 AND cardinality(walks) > 1 AND url <> ALL($5) AND item_key <> ALL($5)))",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(&end.walk)
+    .bind(&live)
+    .bind(parent.created_at)
+    .bind(&all)
+    .bind(settled)
+    .execute(&mut *tx)
+    .await?;
     let documents: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT document_id FROM source_items
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3
@@ -487,22 +514,15 @@ pub async fn finish_walk(
     .await?;
     let left: Left = sqlx::query_as(
         "SELECT $5::bigint AS documents,
-                count(*) FILTER (WHERE NOT claimed) AS unclaimed,
-                count(*) FILTER (WHERE claimed AND $4 <> ALL(walks)) AS other_walks
-         FROM (SELECT i.walks, EXISTS (
-                 SELECT 1 FROM source_walks w
-                 WHERE w.tenant = $1 AND w.store_id = $2 AND w.source_id = $3
-                   AND w.walk = ANY(i.walks)
-                   AND w.last_run_at > now() - make_interval(days => $6)) AS claimed
-               FROM source_items i
-               WHERE i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3) i",
+                count(*) FILTER (WHERE walks = '{}') AS unclaimed,
+                count(*) FILTER (WHERE walks <> '{}' AND $4 <> ALL(walks)) AS other_walks
+         FROM source_items WHERE tenant = $1 AND store_id = $2 AND source_id = $3",
     )
     .bind(s.tenant)
     .bind(s.store_id)
     .bind(s.source_id)
     .bind(&end.walk)
     .bind(documents.len() as i64)
-    .bind(WALK_ACTIVE_DAYS)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -526,6 +546,7 @@ mod tests {
             title: None,
             job_id: None,
             fetched_at: at(fetched_at),
+            signed_in: None,
         }
     }
 

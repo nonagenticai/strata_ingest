@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - `[policy] trusted_provider_hosts` in `providers.toml` (default empty, dev and production): exact DNS names a tenant may register as a provider although they resolve to a private or CGNAT address, over https on the default port only. Every other SSRF rule stays, at registration and at connect time. A tenant's registration of the platform's inference-router emits no strata-ingest cost event, because the router already meters the call.
 - Crawl and sitemap jobs with a `source_id` delete the documents of pages that are gone from strata themselves, in a last step `retract` that runs once every page's job has ended; the parent stays `running` until then. A run that would remove more than `STRATA_INGEST_MAX_REMOVAL_PERCENT` (default 25) of the pages it knows is held (`meta.held`) unless it is sent with `accept_removals`.
-- A page that no crawl or sitemap of its source claims (delivered before this version, or found only by one that has not run for 100 days) is asked for directly: 404 or 410 removes it, anything else keeps it. `meta.kept` counts the pages a run left in place that way or because another crawl or sitemap finds them.
+- A page a run does not find and does not claim (another crawl's, a url job's, one delivered before this version) is asked for directly, at most once in 7 days, when it was last read without a credential: 404 or 410 removes it, anything else keeps it. After a change of URL, filters or depth the old pages therefore stay while they answer; `meta.kept` counts them.
+- A crawl or sitemap with a `source_id` whose pages all completed without a document fails with `no_documents`.
 - `auth.marker`: a text that signed-in pages contain; a page without it is refused.
 
 ### Changed

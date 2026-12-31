@@ -91,8 +91,8 @@ enum Source {
         /// The crawl / sitemap job that found the page.
         #[serde(default)]
         parent_job_id: Option<uuid::Uuid>,
-        /// The page was known, but not found: it is asked for only to learn whether it is still
-        /// there (`discover::ask_directly`).
+        /// The page was known, but not found: it is asked for only to learn whether it is gone
+        /// (`discover::ask_directly`), and never delivered.
         #[serde(default)]
         asked: bool,
     },
@@ -236,6 +236,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                     lastmod: lastmod.clone(),
                     job_id: job.id,
                     fetched_at: Utc::now(),
+                    signed_in: Some(auth.is_some()),
                 })
             };
             if let (Some(scope), Some(lastmod), None) = (scope, &lastmod, &prefetched)
@@ -251,6 +252,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                     lastmod: Some(lastmod.clone()),
                     job_id: job.id,
                     fetched_at: item.fetched_at,
+                    signed_in: item.signed_in,
                 };
                 if let Some(out) = redeliver(ctx, step, &job, &item, same, "lastmod").await? {
                     return Ok(out);
@@ -279,7 +281,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             let header =
                 site_auth::header_for(ctx, job.tenant, job.id, auth.as_deref(), &url).await?;
             let opts = ScrapeOpts {
-                download_images: true,
+                download_images: !asked,
                 link_query: None,
                 header,
             };
@@ -288,21 +290,19 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 (Err(e), Some(_)) if e.code == PAGE_GONE => {
                     return Ok((done(json!({ "gone": true, "url": url })), vec![]));
                 }
+                // Whatever else the site answers, the page is not known to be gone.
                 (Err(e), _)
                     if asked
                         && (e.class != ErrorClass::Retryable || e.code == SITE_UNAVAILABLE) =>
                 {
-                    return Ok(unread(&url, &e.code));
+                    return Ok((done(json!({ "gone": false, "url": url })), vec![]));
+                }
+                (Ok(_), _) if asked => {
+                    return Ok((done(json!({ "gone": false, "url": url })), vec![]));
                 }
                 (page, _) => page?,
             };
-            match site_auth::check_page(auth.as_deref(), marker.as_deref(), &url, &page) {
-                Err(e) if asked => return Ok(unread(&url, &e.code)),
-                r => r?,
-            }
-            if asked && source_items::item_key(&page.final_url).as_deref() != Some(url.as_str()) {
-                return Ok(unread(&url, "redirected"));
-            }
+            site_auth::check_page(auth.as_deref(), marker.as_deref(), &url, &page)?;
             let images = inline_page_images(
                 &page.markdown,
                 &page.final_url,
@@ -313,9 +313,6 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             let images_report = images.report();
             let markdown = images.markdown;
             let size = markdown.len() as u64;
-            if size > max && asked {
-                return Ok(unread(&url, "too_large"));
-            }
             if size > max {
                 return Err(too_large(size, max));
             }
@@ -366,12 +363,6 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         done(output),
         vec![(StepKind::Scan, String::new(), json!({}))],
     ))
-}
-
-/// Acquire's result for a known page that was asked for directly and could not be read: nothing is
-/// delivered or removed, and the job does not fail, because no link names the page any more.
-fn unread(url: &str, why: &str) -> (StepOutput, Vec<(StepKind, String, Value)>) {
-    (done(json!({ "unread": why, "url": url })), vec![])
 }
 
 /// Notes `page` as the page this job delivers (`meta.item`). When it is the page last delivered,

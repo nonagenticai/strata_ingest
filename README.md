@@ -237,18 +237,29 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   before and no longer finds. Right before each removal the page is checked again, so one that another run delivered or
   found meanwhile stays. A page strata does not delete does not stop the others; the step is then retried, and when
   its attempts are used up the parent fails (`removal_unavailable`, `removal_refused`; `POST …/{id}/retry` resumes it).
+  An attempt ends early after 3 pages in a row that strata could not remove, and the next one starts with other pages.
+  After 10 minutes of removals another `retract` step continues.
+- A run whose pages all completed without a single document fails with `error.code` `no_documents` and removes nothing.
 - A walk is not complete when it reached a page or URL cap, or when a page could not be opened (an error, a refused
   page, a host that is not public or does not resolve) or a nested sitemap was refused or unreadable. So while a site
   links to a page that can never be opened, its crawl removes only pages that answer 404 / 410.
-- Each crawl or sitemap of a source, told apart by its URL, filters (`allowed_domains`, `include`, `exclude`) and
-  `max_depth`, only removes pages no other one finds. A page a crawl knows that is still linked, but from a page at
-  `max_depth`, stays.
-- Pages that no crawl or sitemap of the source claims: delivered before this was recorded (0.1), or found
-  only by one that has not run for 100 days (after a change of URL, filters or depth the old one no longer runs). They
-  are never taken for gone because a walk does not find them. The next run asks for each directly (at most 100 per run,
-  in turns; `asked` in the discover output): 404 / 410 removes it, a good answer makes it a page of this walk, and
-  anything else, a redirect included, leaves it. `meta.kept` `{"unclaimed", "other_walks"}` counts the pages a run left
-  in place that no walk, or only another walk, claims.
+- Each crawl or sitemap of a source, told apart by its URL, filters (`allowed_domains`, `include`, `exclude`),
+  `max_depth` and kind of credential, only removes pages no other one finds. A page a crawl knows that is still linked,
+  but from a page at `max_depth`, stays.
+- A 404 / 410 counts for the page's own address only. When an address that redirected to a page is gone, the page itself
+  is asked for (crawl), or goes once a complete walk does not find it. It counts when the page was read without a
+  credential, last time and now, or when the page was read with one both times and no other crawl or sitemap finds it:
+  many sites answer 404 to a reader who may not see the page.
+- **Pages a run does not find and does not claim**: those of another crawl or sitemap of the source, of a url job, and
+  those delivered before this was recorded (0.1). They are never taken for gone because a walk does not find them. A run
+  asks for them directly, without a credential, when they were last read without one (at most 100 per run, each at most
+  once in 7 days, another crawl's only when it was not delivered for 7 days; `asked` in the discover output). 404 / 410
+  removes the page; any other answer leaves the page and its document as they are.
+- **After a change of URL, filters, depth or kind of credential** the pages only the old crawl or sitemap found stay in
+  strata, and are no longer updated, for as long as they answer, until somebody removes them there
+  (`DELETE /api/sources/{source_id}/documents?item_key=`). `accept_removals` does not remove them: they may belong to
+  another job. `meta.kept` `{"unclaimed", "other_walks"}` counts the pages a run left in place that no crawl or sitemap,
+  or only another one, claims.
 - **Held runs.** A run that would remove more than `MAX_REMOVAL_PERCENT` of the pages its walk covers, and more than 2, removes
   nothing. It completes with `meta.held` `{"known", "to_remove"}`. To go through with it, send the job again with
   `"accept_removals": true` next to `source`.

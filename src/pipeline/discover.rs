@@ -111,8 +111,8 @@ pub struct SitemapConfig {
 }
 
 impl Discovery {
-    /// Names the walk among the walks of a source: which pages it covers. A run with other filters
-    /// or another depth is another walk; one with a lower page cap is the same, cut short.
+    /// Names the walk among the walks of a source: which pages it covers. A run with other filters,
+    /// another depth or another kind of credential is another walk; one with a lower page cap is the same, cut short.
     pub fn walk_id(&self) -> String {
         let sorted = |v: &[String]| {
             let mut v = v.to_vec();
@@ -121,10 +121,22 @@ impl Discovery {
         };
         let what = match self {
             Discovery::Crawl(c) => {
-                json!(["crawl", c.url, sorted(&c.allowed_domains), c.max_depth])
+                json!([
+                    "crawl",
+                    c.url,
+                    sorted(&c.allowed_domains),
+                    c.max_depth,
+                    c.auth
+                ])
             }
             Discovery::Sitemap(c) => {
-                json!(["sitemap", c.url, sorted(&c.include), sorted(&c.exclude)])
+                json!([
+                    "sitemap",
+                    c.url,
+                    sorted(&c.include),
+                    sorted(&c.exclude),
+                    c.auth
+                ])
             }
         };
         let digest = Sha256::digest(what.to_string().as_bytes());
@@ -216,7 +228,7 @@ pub async fn discover(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let Some(scope) = Scope::of(&parent) else {
         return Ok((done(output), vec![]));
     };
-    end.asked = ask_directly(ctx, step, &parent, scope, &d, &end).await?;
+    end.asked = ask_directly(ctx, step, &parent, scope, &end).await?;
     output["asked"] = json!(end.asked.len());
     let input = serde_json::to_value(&end)
         .map_err(|e| internal(IngestError::InvalidInput(e.to_string())))?;
@@ -226,21 +238,17 @@ pub async fn discover(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     ))
 }
 
-/// Creates a child for known pages that neither this walk found nor an active walk claims, at most
-/// [`MAX_ASKED_PER_RUN`]: only the page itself can tell whether it is still there. Returns their
-/// item keys.
+/// Creates a child for known pages this walk did not find and does not judge
+/// ([`source_items::to_ask`]), at most [`MAX_ASKED_PER_RUN`], that only learns whether the page is
+/// gone. Like the read they come from, it sends no credential. Returns their item keys.
 async fn ask_directly(
     ctx: &Ctx,
     step: &ClaimedStep,
     parent: &Job,
     scope: Scope<'_>,
-    d: &Discovery,
     end: &WalkEnd,
 ) -> Result<Vec<String>, StepError> {
-    source_items::walk_runs(&ctx.pool, scope, &end.walk)
-        .await
-        .map_err(internal)?;
-    let pages = source_items::unclaimed(&ctx.pool, scope, parent, &end.found, MAX_ASKED_PER_RUN)
+    let pages = source_items::to_ask(&ctx.pool, scope, parent, end, MAX_ASKED_PER_RUN)
         .await
         .map_err(internal)?;
     let mut children = Vec::new();
@@ -248,11 +256,11 @@ async fn ask_directly(
         if !matches!(page_host(ctx, url).await, HostCheck::Public) {
             continue;
         }
-        let mut source = d.page_source(parent.id, url);
-        source["asked"] = json!(true);
         children.push(NewChild {
             id: child_id(parent.id, url),
-            source,
+            source: json!({
+                "kind": "url", "url": url, "parent_job_id": parent.id, "asked": true,
+            }),
         });
     }
     jobs::add_children(&ctx.pool, step, parent, &children, None)

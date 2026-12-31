@@ -137,9 +137,12 @@ const _: () = assert!(CRAWL_MAX_LINKS_PER_PAGE > CRAWL_MAX_PAGES);
 
 /// A sync that would remove a larger share of the pages it knows is held (`pipeline::retract`).
 pub const DEFAULT_MAX_REMOVAL_PERCENT: u32 = 25;
+/// How long one Retract step removes pages before another continues; far below its deadline.
+pub const RETRACT_SLICE_S: u64 = 600;
 /// Pages a sync may remove whatever their share, so a source of a few pages still syncs.
 pub const REMOVAL_ALWAYS_ALLOWED: usize = 2;
-/// Known pages that no walk claims which one run asks for directly; the next run asks for others.
+/// Known pages that its walk did not find which one run asks for directly; the next run asks for
+/// others.
 pub const MAX_ASKED_PER_RUN: i64 = 100;
 
 /// The run ceiling of a step of `kind`.
@@ -178,6 +181,8 @@ pub struct Limits {
     pub docling_ocr_engine: String,
     /// 100 never holds a sync.
     pub max_removal_percent: u32,
+    /// [`RETRACT_SLICE_S`]; not a setting.
+    pub retract_slice_s: u64,
 }
 
 impl Default for Limits {
@@ -195,6 +200,7 @@ impl Default for Limits {
             max_ocr_input_bytes: DEFAULT_MAX_OCR_INPUT_BYTES,
             docling_ocr_engine: DEFAULT_DOCLING_OCR_ENGINE.to_string(),
             max_removal_percent: DEFAULT_MAX_REMOVAL_PERCENT,
+            retract_slice_s: RETRACT_SLICE_S,
         }
     }
 }
@@ -254,6 +260,7 @@ impl Limits {
                 "STRATA_INGEST_MAX_REMOVAL_PERCENT",
                 d.max_removal_percent,
             )?,
+            retract_slice_s: d.retract_slice_s,
         };
         let positive = [
             ("STRATA_INGEST_MAX_UPLOAD_BYTES", limits.max_upload_bytes),
