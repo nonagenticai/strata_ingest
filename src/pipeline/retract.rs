@@ -1,4 +1,5 @@
-//! The Retract step of a crawl / sitemap parent job with a `source_id`: the end of a sync, run
+//! The Retract step of a crawl / sitemap parent job with a `source_id` (an event's is in
+//! `pipeline::events`): the end of a sync, run
 //! once every child job has ended (`steps::claim_next`). It decides which known pages are gone and
 //! removes them from strata by item key.
 //!
@@ -19,14 +20,17 @@
 //! - The parent has the documents of all known pages its children did not deliver in its
 //!   `document_ids`, so a caller that deletes what a run did not name deletes none of them.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Ctx;
+use super::events;
 use super::steps::StepResult;
-use crate::db::jobs;
+use crate::db::jobs::{self, Job};
 use crate::db::source_items::{self, Scope};
 use crate::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
@@ -57,12 +61,18 @@ pub struct WalkEnd {
 }
 
 /// Whether removing `remove` of `known` pages needs the caller's consent.
-fn too_many(remove: usize, known: usize, max_percent: u32) -> bool {
+pub(crate) fn too_many(remove: usize, known: usize, max_percent: u32) -> bool {
     remove > REMOVAL_ALWAYS_ALLOWED
         && remove.saturating_mul(100) > known.saturating_mul(max_percent as usize)
 }
 
 pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
+    let parent = jobs::job(&ctx.pool, step.tenant, step.job_id)
+        .await
+        .map_err(internal)?;
+    if parent.source["kind"] == events::KIND {
+        return events::retract(ctx, step, &parent).await;
+    }
     let end = WalkEnd::deserialize(&step.input).map_err(|e| {
         err(
             ErrorClass::InvalidRequest,
@@ -70,9 +80,6 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             e.to_string(),
         )
     })?;
-    let parent = jobs::job(&ctx.pool, step.tenant, step.job_id)
-        .await
-        .map_err(internal)?;
     let Some(scope) = Scope::of(&parent) else {
         return Ok((StepOutput::default(), vec![]));
     };
@@ -107,7 +114,6 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             ctx.cfg.limits.max_removal_percent,
         );
     let mut removed = 0usize;
-    let mut unfinished = false;
     if held {
         tracing::warn!(job = %parent.id, known = known.len(), remove = remove.len(), "removal held");
         let counts = json!({ "held": { "known": known.len(), "to_remove": remove.len() } });
@@ -115,53 +121,10 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             .await
             .map_err(internal)?;
     } else {
-        // Each attempt starts with other pages, so those strata fails on do not shield the rest.
-        if !remove.is_empty() {
-            let tried = usize::try_from(step.attempt - 1).unwrap_or(0) * MAX_FAILURES_IN_A_ROW;
-            let start = tried % remove.len();
-            remove.rotate_left(start);
-        }
-        let started = Instant::now();
-        let slice = Duration::from_secs(ctx.cfg.limits.retract_slice_s);
-        let mut failed: Vec<IngestError> = vec![];
-        let mut in_a_row = 0usize;
-        for key in &remove {
-            let Some(lock) = source_items::lock_for_removal(&ctx.pool, scope, &parent, key)
-                .await
-                .map_err(internal)?
-            else {
-                tracing::info!(job = %parent.id, item = %key, "page found by a newer run: kept");
-                continue;
-            };
-            match ctx
-                .strata
-                .delete_item(parent.tenant, parent.store_id, scope.source_id, key)
-                .await
-            {
-                Ok(()) => {
-                    source_items::forget(lock, scope, key)
-                        .await
-                        .map_err(internal)?;
-                    removed += 1;
-                    in_a_row = 0;
-                    if started.elapsed() >= slice {
-                        unfinished = true;
-                        break;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(job = %parent.id, item = %key, error = %e, "page not removed");
-                    let passing = matches!(e, IngestError::Upstream { .. });
-                    in_a_row = if passing { in_a_row + 1 } else { 0 };
-                    failed.push(e);
-                    if in_a_row >= MAX_FAILURES_IN_A_ROW {
-                        break;
-                    }
-                }
-            }
-        }
+        let r = remove_pages(ctx, step, &parent, scope, &mut remove, Removal::Walk).await?;
+        removed = r.removed;
         // What is left is for a step of its own: this one made progress.
-        if unfinished {
+        if r.unfinished {
             let done = json!({
                 "complete": complete,
                 "known": known.len(),
@@ -177,9 +140,6 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 },
                 vec![(StepKind::Retract, next.to_string(), step.input.clone())],
             ));
-        }
-        if !failed.is_empty() {
-            return Err(removal_failed(&failed, remove.len()));
         }
     }
     let left = source_items::finish_walk(&ctx.pool, scope, &parent, &end, &gone, complete && !held)
@@ -208,6 +168,93 @@ pub async fn retract(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         },
         vec![],
     ))
+}
+
+/// Why pages are removed, and so what keeps one of them after all.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Removal<'a> {
+    /// A walk judged them: a page that another run delivered or found meanwhile stays.
+    Walk,
+    /// They answered 404 / 410 at these moments: a page that was read later stays.
+    Observed(&'a HashMap<&'a str, DateTime<Utc>>),
+}
+
+/// What [`remove_pages`] did.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Removed {
+    pub removed: usize,
+    /// The time slice was over first.
+    pub unfinished: bool,
+}
+
+/// Removes the pages `remove` from strata, each under its lock, and forgets them. An error when
+/// strata failed to remove some; the others are gone then.
+pub(super) async fn remove_pages(
+    ctx: &Ctx,
+    step: &ClaimedStep,
+    parent: &Job,
+    scope: Scope<'_>,
+    remove: &mut [&str],
+    why: Removal<'_>,
+) -> Result<Removed, StepError> {
+    // Each attempt starts with other pages, so those strata fails on do not shield the rest.
+    if !remove.is_empty() {
+        let tried = usize::try_from(step.attempt - 1).unwrap_or(0) * MAX_FAILURES_IN_A_ROW;
+        let start = tried % remove.len();
+        remove.rotate_left(start);
+    }
+    let started = Instant::now();
+    let slice = Duration::from_secs(ctx.cfg.limits.retract_slice_s);
+    let mut failed: Vec<IngestError> = vec![];
+    let (mut removed, mut in_a_row) = (0usize, 0usize);
+    for &key in remove.iter() {
+        let lock = match why {
+            Removal::Walk => source_items::lock_for_removal(&ctx.pool, scope, parent, key).await,
+            Removal::Observed(at) => match at.get(key) {
+                Some(at) => source_items::lock_if_older(&ctx.pool, scope, key, *at).await,
+                None => Ok(None),
+            },
+        };
+        let Some(lock) = lock.map_err(internal)? else {
+            tracing::info!(job = %parent.id, item = %key, "page found by a newer run: kept");
+            continue;
+        };
+        match ctx
+            .strata
+            .delete_item(parent.tenant, parent.store_id, scope.source_id, key)
+            .await
+        {
+            Ok(()) => {
+                source_items::forget(lock, scope, key)
+                    .await
+                    .map_err(internal)?;
+                removed += 1;
+                in_a_row = 0;
+                if started.elapsed() >= slice {
+                    return Ok(Removed {
+                        removed,
+                        unfinished: true,
+                    });
+                }
+            }
+            Err(e) => {
+                tracing::warn!(job = %parent.id, item = %key, error = %e, "page not removed");
+                let passing = matches!(e, IngestError::Upstream { .. });
+                in_a_row = if passing { in_a_row + 1 } else { 0 };
+                failed.push(e);
+                if in_a_row >= MAX_FAILURES_IN_A_ROW {
+                    break;
+                }
+            }
+        }
+    }
+    if !failed.is_empty() {
+        return Err(removal_failed(&failed, remove.len()));
+    }
+    Ok(Removed {
+        removed,
+        unfinished: false,
+    })
 }
 
 /// Retried while any of the failures may pass.

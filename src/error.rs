@@ -38,6 +38,16 @@ pub enum IngestError {
     RequestTimeout(String),
     #[error("unauthorized")]
     Unauthorized,
+    /// A correctly signed event whose timestamp is too far from this clock: 401 `event_expired`.
+    #[error("the event's timestamp is more than {0} s from the time here; sign it again")]
+    EventExpired(i64),
+    /// An event names pages that were read with a credential, and brings none: 409
+    /// `credential_required`. Nothing was recorded.
+    #[error("credential required: {0}")]
+    CredentialRequired(String),
+    /// An event names no page of its source: 422 `out_of_scope`.
+    #[error("out of scope: {0}")]
+    OutOfScope(String),
     #[error("conflict: {0}")]
     Conflict(String),
     /// The store is in a published platform pack's subtree, which strata freezes (strata_rag
@@ -106,6 +116,9 @@ impl IngestError {
             IngestError::PayloadTooLarge => "payload_too_large",
             IngestError::RequestTimeout(_) => "request_timeout",
             IngestError::Unauthorized => "unauthorized",
+            IngestError::EventExpired(_) => "event_expired",
+            IngestError::CredentialRequired(_) => "credential_required",
+            IngestError::OutOfScope(_) => "out_of_scope",
             IngestError::Conflict(_) => "conflict",
             IngestError::PackPublished(_) => "pack_published",
             IngestError::TargetNotEmpty(_) => "target_not_empty",
@@ -132,12 +145,14 @@ impl IngestError {
             | IngestError::InvalidInput(_)
             | IngestError::UnsupportedType(_)
             | IngestError::UnsupportedSourceKind(_)
+            | IngestError::OutOfScope(_)
             | IngestError::ProviderRejected { .. } => 422,
             IngestError::BadRequest(_) => 400,
             IngestError::PayloadTooLarge => 413,
             IngestError::RequestTimeout(_) => 408,
-            IngestError::Unauthorized => 401,
+            IngestError::Unauthorized | IngestError::EventExpired(_) => 401,
             IngestError::Conflict(_)
+            | IngestError::CredentialRequired(_)
             | IngestError::PackPublished(_)
             | IngestError::TargetNotEmpty(_)
             | IngestError::ChildOfParentJob { .. }

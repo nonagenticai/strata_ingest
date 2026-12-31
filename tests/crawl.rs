@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use common::{FakeStorage, STORAGE_BUCKET, TestDb};
+use strata_ingest::api::source_events::hmac_sha256;
 use strata_ingest::config::{Config, Mode, ProvidersFile, Region, Secret};
 use strata_ingest::db::source_items::{self, Scope};
 use strata_ingest::db::{jobs, source_credentials, steps};
@@ -177,25 +178,42 @@ fn gzip(s: &str) -> Vec<u8> {
 #[derive(Default)]
 struct Maps {
     port: std::sync::atomic::AtomicU16,
+    /// The `ETag` of `sitemap.xml`, which then answers 304 to whoever has it.
+    etag: std::sync::Mutex<Option<String>>,
     hits: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 /// Child sitemaps `many.xml` names: far more than `SITEMAP_MAX_CHILD_SITEMAPS`.
 const MANY: usize = 120;
 
-async fn sitemap_handler(State(maps): State<Arc<Maps>>, Path(path): Path<String>) -> Response {
+async fn sitemap_handler(
+    State(maps): State<Arc<Maps>>,
+    Path(path): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let port = maps.port.load(std::sync::atomic::Ordering::SeqCst);
     *maps.hits.lock().unwrap().entry(path.clone()).or_default() += 1;
     let xml =
         |s: String| ([(axum::http::header::CONTENT_TYPE, "application/xml")], s).into_response();
+    let etag = maps.etag.lock().unwrap().clone();
     match path.as_str() {
-        "sitemap.xml" => xml(urlset(&[
-            page("/docs/a"),
-            page("/docs/b"),
-            page("/old/docs/c"),
-            page("/blog/d"),
-            page("/docs/a#again"),
-        ])),
+        "sitemap.xml" => {
+            let has = headers.get("if-none-match").and_then(|v| v.to_str().ok());
+            if etag.is_some() && has == etag.as_deref() {
+                return StatusCode::NOT_MODIFIED.into_response();
+            }
+            let mut resp = xml(urlset(&[
+                page("/docs/a"),
+                page("/docs/b"),
+                page("/old/docs/c"),
+                page("/blog/d"),
+                page("/docs/a#again"),
+            ]));
+            if let Some(etag) = etag {
+                resp.headers_mut().insert("etag", etag.parse().unwrap());
+            }
+            resp
+        }
         "index.xml" => xml(index(port, &["s1.xml.gz", "nested.xml", "missing.xml"])),
         "s1.xml.gz" => gzip(&urlset(&[page("/g/1"), page("/g/2")])).into_response(),
         "nested.xml" => xml(index(port, &["s2.xml"])),
@@ -2656,4 +2674,474 @@ async fn deleting_a_parent_waits_for_a_running_child() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["deleted_jobs"], 5, "{v}");
     assert_eq!(e.job_count().await, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// source events
+
+const SOURCE: &str = "care-bus-crawl-1";
+
+struct Key {
+    id: String,
+    secret: String,
+}
+
+/// An event's headers, signed `age` seconds ago.
+fn signed(key: &Key, age: i64, body: &[u8]) -> [(&'static str, String); 3] {
+    let at = (chrono::Utc::now().timestamp() - age).to_string();
+    let mac = hmac_sha256(key.secret.as_bytes(), &[at.as_bytes(), b".", body]);
+    let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+    [
+        ("x-strata-key", key.id.clone()),
+        ("x-strata-timestamp", at),
+        ("x-strata-signature", format!("v1={hex}")),
+    ]
+}
+
+/// The state of page `path` in an event's answer.
+fn state<'a>(answer: &'a Value, path: &str) -> &'a str {
+    let items = answer["items"].as_array().unwrap();
+    let item = items.iter().find(|i| i["url"] == page(path));
+    item.unwrap_or_else(|| panic!("{path} in {answer}"))["status"]
+        .as_str()
+        .unwrap()
+}
+
+impl Env {
+    async fn event_key(&self, source: &str) -> Key {
+        let r = self
+            .http
+            .post(format!("{}/api/sources/{source}/event-keys", self.url))
+            .bearer_auth(TOKEN)
+            .json(&json!({"store_id": leaf()}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201);
+        let v: Value = r.json().await.unwrap();
+        Key {
+            id: v["key_id"].as_str().unwrap().into(),
+            secret: v["secret"].as_str().unwrap().into(),
+        }
+    }
+
+    async fn send_event(
+        &self,
+        source: &str,
+        headers: &[(&'static str, String)],
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let mut r = self
+            .http
+            .post(format!("{}/api/sources/{source}/events", self.url))
+            .body(body);
+        for (name, value) in headers {
+            r = r.header(*name, value);
+        }
+        let r = r.send().await.unwrap();
+        let s = StatusCode::from_u16(r.status().as_u16()).unwrap();
+        (s, r.json().await.unwrap())
+    }
+
+    /// Sends `event` of [`SOURCE`], signed now.
+    async fn event(&self, key: &Key, event: &Value) -> (StatusCode, Value) {
+        let body = event.to_string().into_bytes();
+        let headers = signed(key, 0, &body);
+        self.send_event(SOURCE, &headers, body).await
+    }
+
+    /// Sends `event`, which must be new, and runs it to its end; returns how it ended.
+    async fn handled(&self, key: &Key, event: &Value) -> Value {
+        let (s, v) = self.event(key, event).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        self.run_to_end(serde_json::from_value(v["job_id"].clone()).unwrap())
+            .await;
+        let (s, v) = self.event(key, event).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    }
+
+    /// Runs the Discover step of `body` only: its pages are read and wait for their delivery.
+    async fn discovered(&self, body: &Value) -> Uuid {
+        let parent = self.accepted(body).await;
+        let pool = &self.db.pool;
+        let step = steps::claim_next(pool, 10).await.unwrap().expect("a step");
+        assert_eq!(step.job_id, parent);
+        let (out, next) = discover::discover(&self.ctx, &step).await.expect("runs");
+        steps::complete_and_enqueue(pool, &step, out, &next)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE ingest_steps SET run_after = now() + interval '1 hour'
+             WHERE job_id IN (SELECT id FROM ingest_jobs WHERE id = $1 OR parent_job_id = $1)",
+        )
+        .bind(parent)
+        .execute(pool)
+        .await
+        .unwrap();
+        parent
+    }
+
+    fn rewrite(&self, path: &str, text: &str) {
+        let mut texts = self.scraper.text.lock().unwrap();
+        texts.insert(page(path), text.into());
+    }
+}
+
+fn changed(id: &str, paths: &[&str]) -> Value {
+    json!({"event_id": id, "changed": hub(paths)})
+}
+
+fn removed(id: &str, paths: &[&str]) -> Value {
+    json!({"event_id": id, "removed": hub(paths)})
+}
+
+#[tokio::test]
+async fn a_source_has_a_few_event_keys_and_a_deleted_one_signs_nothing() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let old = e.event_key(SOURCE).await;
+    assert_eq!(old.secret.len(), 64);
+    let new = e.event_key(SOURCE).await;
+    // Both work until the old one goes.
+    e.handled(&old, &changed("e-1", &["/a"])).await;
+    e.handled(&new, &changed("e-2", &["/a"])).await;
+    let path = format!("/api/sources/{SOURCE}/event-keys");
+    let (s, v) = e.call(reqwest::Method::GET, &path).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["keys"].as_array().unwrap().len(), 2, "{v}");
+    assert!(v["keys"][0]["last_used_at"].is_string(), "{v}");
+    assert!(!v.to_string().contains(&old.secret));
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM source_event_keys k WHERE strpos(k::text, $1) > 0
+            OR strpos(encode(ciphertext, 'escape'), $1) > 0",
+    )
+    .bind(&old.secret)
+    .fetch_one(&e.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+
+    let gone = e
+        .http
+        .delete(format!("{}{path}/{}", e.url, old.id))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status().as_u16(), 204);
+    let (s, v) = e.event(&old, &changed("e-3", &["/a"])).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    e.handled(&new, &changed("e-3", &["/a"])).await;
+
+    for _ in 0..3 {
+        e.event_key(SOURCE).await;
+    }
+    let post = |url: String| e.http.post(url).json(&json!({"store_id": leaf()}));
+    let url = format!("{}{path}", e.url);
+    let full = post(url.clone()).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(full.status().as_u16(), 409);
+    // Keys are the tenant's to make, not a signer's.
+    assert_eq!(post(url).send().await.unwrap().status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn an_event_without_a_right_signature_is_refused() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    let jobs = e.job_count().await;
+    let body = changed("e-1", &["/a"]).to_string().into_bytes();
+    let good = signed(&key, 0, &body);
+    let mut wrong_mac = good.clone();
+    wrong_mac[2].1 = format!("v1={}", "0".repeat(64));
+    let mut unknown_key = good.clone();
+    unknown_key[0].1 = Uuid::now_v7().to_string();
+    let mut other_time = good.clone();
+    other_time[1].1 = (chrono::Utc::now().timestamp() - 1).to_string();
+    let other_body = changed("e-1", &["/"]).to_string().into_bytes();
+    for (what, source, headers, body) in [
+        ("none", SOURCE, &good[..0], &body),
+        ("no signature", SOURCE, &good[..2], &body),
+        ("another signature", SOURCE, &wrong_mac[..], &body),
+        ("an unknown key", SOURCE, &unknown_key[..], &body),
+        ("another time", SOURCE, &other_time[..], &body),
+        ("another body", SOURCE, &good[..], &other_body),
+        ("another source", "care-bus-crawl-2", &good[..], &body),
+    ] {
+        let (s, v) = e.send_event(source, headers, body.clone()).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{what}: {v}");
+        assert_eq!(v["error"]["code"], "unauthorized", "{what}: {v}");
+    }
+    for age in [400, -400] {
+        let (s, v) = e
+            .send_event(SOURCE, &signed(&key, age, &body), body.clone())
+            .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+        assert_eq!(v["error"]["code"], "event_expired", "{v}");
+    }
+    assert_eq!(e.job_count().await, jobs);
+    // The other routes still want the bearer token, and an unknown path tells nothing.
+    for path in ["/api/ingest/jobs", "/api/sources/x/nothing"] {
+        let r = e.http.get(format!("{}{path}", e.url)).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 401, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_event_reads_only_the_pages_it_names() {
+    let e = env(star(&["/a", "/b", "/c"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    let (first, _) = e.sync(&body).await;
+    let before = e.delivered(first).await;
+    let key = e.event_key(SOURCE).await;
+    e.rewrite("/a", "The text is new.");
+    e.received.lock().unwrap().clear();
+
+    let v = e
+        .handled(&key, &changed("e-1", &["/a", "/b", "/new"]))
+        .await;
+    assert_eq!(v["status"], "completed", "{v}");
+    for path in ["/a", "/b", "/new"] {
+        assert_eq!(state(&v, path), "delivered", "{v}");
+    }
+    let hits = |p: &str| e.hits(&page(p));
+    assert_eq!((hits("/"), hits("/a"), hits("/b")), (1, 2, 2));
+    assert_eq!((hits("/c"), hits("/new")), (1, 1));
+    assert!(e.held_text(&page("/a")).as_str().unwrap().contains("new"));
+    let job: Uuid = serde_json::from_value(v["job_id"].clone()).unwrap();
+    let after = e.delivered(job).await;
+    // The same documents; the unchanged page was not converted again.
+    assert_eq!(after[&page("/a")].1, before[&page("/a")].1);
+    assert_eq!(after[&page("/b")].1, before[&page("/b")].1);
+    assert_eq!(after[&page("/b")].0, UNCHANGED);
+    assert!(after[&page("/a")].0.len() > UNCHANGED.len());
+    // They stay part of the source's run and keep its document fields.
+    for b in e.received.lock().unwrap().iter() {
+        assert_eq!(b["source_run"], "run-3", "{b}");
+        assert_eq!(b["topic_keys"], json!(["site/docs"]), "{b}");
+    }
+    // The next sync knows them all; the page no link leads to is only asked for.
+    let (second, _) = e.sync(&body).await;
+    let mut again = e.delivered(second).await;
+    assert_eq!(again.remove(&page("/new")).unwrap().0, ["acquire"]);
+    assert!(again.values().all(|(kinds, _)| *kinds == UNCHANGED));
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b", "/c", "/new"]));
+}
+
+#[tokio::test]
+async fn an_event_sent_again_reads_nothing_again() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    let v = e.handled(&key, &changed("e-1", &["/a", "/b"])).await;
+    let (jobs, hits) = (e.job_count().await, e.hits(&page("/a")));
+    // Also with its pages in another order.
+    let (s, again) = e.event(&key, &changed("e-1", &["/b", "/a"])).await;
+    assert_eq!((s, &again), (StatusCode::OK, &v));
+    let (s, other) = e.event(&key, &changed("e-1", &["/a"])).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{other}");
+    assert_eq!((e.job_count().await, e.hits(&page("/a"))), (jobs, hits));
+}
+
+#[tokio::test]
+async fn a_removal_is_checked_at_the_origin() {
+    let e = env(star(&["/a", "/b", "/c"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    e.fails("/a", "HTTP 404: Not Found");
+    e.fails("/c", "HTTP 403: Forbidden");
+    let v = e.handled(&key, &removed("e-1", &["/a", "/b", "/c"])).await;
+    assert_eq!(state(&v, "/a"), "gone", "{v}");
+    assert_eq!(state(&v, "/b"), "delivered", "{v}");
+    assert_eq!(state(&v, "/c"), "failed", "{v}");
+    let c = v["items"].as_array().unwrap().last().unwrap();
+    assert_eq!(c["error"]["code"], "source_auth", "{v}");
+    assert_eq!(e.held().await, hub(&["/", "/b", "/c"]));
+    // It is back.
+    e.scraper.broken.lock().unwrap().clear();
+    e.handled(&key, &changed("e-2", &["/a"])).await;
+    assert_eq!(e.held().await, hub(&["/", "/a", "/b", "/c"]));
+}
+
+/// A crawl has read its pages; before it delivers them, the origin changes one and removes another.
+#[tokio::test]
+async fn an_event_during_a_crawl_has_the_last_word() {
+    let e = env(star(&["/a", "/b", "/c"]), 3).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    e.rewrite("/a", "The second text.");
+    e.rewrite("/b", "The second text.");
+    let crawl = e.discovered(&body).await;
+    e.rewrite("/a", "The third text.");
+    e.fails("/b", "HTTP 410: Gone");
+    let key = e.event_key(SOURCE).await;
+    let v = json!({"event_id": "e-1", "changed": hub(&["/a"]), "removed": hub(&["/b"])});
+    let v = e.handled(&key, &v).await;
+    assert_eq!((state(&v, "/a"), state(&v, "/b")), ("delivered", "gone"));
+
+    sqlx::query("UPDATE ingest_steps SET run_after = now() WHERE status = 'pending'")
+        .execute(&e.db.pool)
+        .await
+        .unwrap();
+    let view = e.run_to_end(crawl).await;
+    assert_eq!(view["status"], "completed", "{view}");
+    assert!(e.held_text(&page("/a")).as_str().unwrap().contains("third"));
+    assert_eq!(e.held().await, hub(&["/", "/a", "/c"]));
+    // The run names the document of the page it did not deliver.
+    assert_eq!(e.unnamed(crawl).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn many_removals_are_held_also_when_they_come_in_small_events() {
+    let e = env(star(&["/1", "/2", "/3", "/4", "/5", "/6", "/7"]), 1).await;
+    let mut body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let key = e.event_key(SOURCE).await;
+    for path in ["/1", "/2", "/3", "/4"] {
+        e.fails(path, "HTTP 404: Not Found");
+    }
+    let v = e.handled(&key, &removed("e-1", &["/1", "/2"])).await;
+    assert!(v.get("held").is_none(), "{v}");
+    let v = e.handled(&key, &removed("e-2", &["/3"])).await;
+    assert_eq!(v["held"], json!({"known": 8, "to_remove": 3}), "{v}");
+    assert_eq!(state(&v, "/3"), "kept", "{v}");
+    assert_eq!(e.held().await.len(), 6);
+    // A sync that accepts removals settles it.
+    body["accept_removals"] = json!(true);
+    e.relink("/", &["/5", "/6", "/7"]);
+    e.sync(&body).await;
+    assert_eq!(e.held().await, hub(&["/", "/5", "/6", "/7"]));
+}
+
+#[tokio::test]
+async fn an_event_reaches_no_page_outside_its_source() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    let jobs = e.job_count().await;
+    let outside = [
+        "https://other.org/x",
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest",
+        "file:///etc/passwd",
+    ];
+    let (s, v) = e
+        .event(&key, &json!({"event_id": "e-1", "changed": outside}))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "out_of_scope", "{v}");
+    assert_eq!(e.job_count().await, jobs);
+
+    // Inside the crawl's domain by name, but not public by address.
+    let evil = "https://evil.site.example.com/x";
+    let v = json!({"event_id": "e-1", "changed": [page("/a"), outside[0], evil]});
+    let v = e.handled(&key, &v).await;
+    assert_eq!(state(&v, "/a"), "delivered", "{v}");
+    assert_eq!(v["items"][1]["error"]["code"], "host_not_public", "{v}");
+    assert_eq!(
+        v["refused"],
+        json!([{"url": outside[0], "reason": "out_of_scope"}])
+    );
+    assert_eq!((e.hits(evil), e.hits(outside[0])), (0, 0));
+}
+
+#[tokio::test]
+async fn a_page_behind_a_login_needs_the_credential_with_the_event() {
+    let mut s = star(&["/a", "/b"]);
+    s.private = hub(&["/", "/a", "/b"]).into_iter().collect();
+    let e = env(s, 1).await;
+    e.sync(&signed_in(json!({"url": page("/")}))).await;
+    source_credentials::sweep(&e.db.pool).await.unwrap();
+    let key = e.event_key(SOURCE).await;
+    let (jobs, hits) = (e.job_count().await, e.hits(&page("/a")));
+    let mut event = changed("e-1", &["/a"]);
+    let (s, v) = e.event(&key, &event).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "credential_required", "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains(&page("/a")), "{v}");
+    assert_eq!((e.job_count().await, e.hits(&page("/a"))), (jobs, hits));
+
+    // The same event, now with the credential.
+    e.rewrite("/a", "The text is new.");
+    event["auth"] = json!({"type": "cookie"});
+    event["credentials"] = json!({"secret": SESSION});
+    let v = e.handled(&key, &event).await;
+    assert_eq!(state(&v, "/a"), "delivered", "{v}");
+    assert!(!v.to_string().contains(SESSION));
+    assert!(e.held_text(&page("/a")).as_str().unwrap().contains("new"));
+    source_credentials::sweep(&e.db.pool).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM source_credentials")
+        .fetch_one(&e.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn an_event_is_limited_in_size_and_shape() {
+    let e = env(star(&["/a"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    let many: Vec<String> = (0..51).map(|i| page(&format!("/{i}"))).collect();
+    for (what, event) in [
+        ("no page", json!({"event_id": "e"})),
+        ("too many", json!({"event_id": "e", "changed": many})),
+        ("no id", json!({"event_id": " ", "changed": [page("/a")]})),
+        (
+            "a field that is not there",
+            json!({"event_id": "e", "changed": [page("/a")], "accept_removals": true}),
+        ),
+        (
+            "a credential without its kind",
+            json!({"event_id": "e", "changed": [page("/a")], "credentials": {"secret": SESSION}}),
+        ),
+    ] {
+        let (s, v) = e.event(&key, &event).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {v}");
+        assert!(!v.to_string().contains(SESSION), "{what}: {v}");
+    }
+    let (s, v) = e
+        .event(&key, &json!({"event_id": "x".repeat(262_144)}))
+        .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    assert_eq!(v["error"]["code"], "payload_too_large", "{v}");
+}
+
+#[tokio::test]
+async fn an_event_does_not_wait_behind_a_backlog_and_does_not_take_every_worker() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    e.sync(&crawl_body(json!({"url": page("/")}))).await;
+    let key = e.event_key(SOURCE).await;
+    let older = e.accepted(&crawl_body(json!({"url": page("/")}))).await;
+    let mut events = vec![];
+    for id in ["e-1", "e-2"] {
+        let (_, v) = e.event(&key, &changed(id, &["/a"])).await;
+        let job: Uuid = serde_json::from_value(v["job_id"].clone()).unwrap();
+        events.push(job);
+    }
+    let mut order = vec![];
+    for _ in 0..3 {
+        let step = steps::claim_next(&e.db.pool, 10).await.unwrap();
+        order.push(step.expect("a step").job_id);
+    }
+    assert_eq!(order, [events[0], older, events[1]]);
+}
+
+#[tokio::test]
+async fn an_unchanged_sitemap_is_not_downloaded_again() {
+    let e = env(Scraper::default(), 10).await;
+    let mut body = sitemap_body(json!({"url": e.map("sitemap.xml")}));
+    body["source_id"] = json!("map-1");
+    *e.maps.etag.lock().unwrap() = Some("\"v1\"".into());
+    let unchanged = |view: &Value| view["steps"][0]["output"]["sitemaps_unchanged"].clone();
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(unchanged(&view), 0, "{view}");
+    let (second, view) = e.sync(&body).await;
+    assert_eq!(unchanged(&view), 1, "{view}");
+    assert_eq!(e.delivered(second).await.len(), 4);
+    *e.maps.etag.lock().unwrap() = Some("\"v2\"".into());
+    let (_, view) = e.sync(&body).await;
+    assert_eq!(unchanged(&view), 0, "{view}");
 }

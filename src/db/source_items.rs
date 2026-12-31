@@ -23,6 +23,8 @@ pub const LASTMOD_TRUST: TimeDelta = TimeDelta::days(7);
 /// How long the answer of a page that was asked for directly holds, and how long a page of another
 /// walk goes undelivered before it is asked for.
 pub const ASK_AGAIN_DAYS: i32 = 7;
+/// How long a removal is remembered; a run that read the page before it has long ended by then.
+const REMOVAL_NOTE_DAYS: i32 = 7;
 /// A date without a time ends at a different moment per time zone.
 const DATE_SLACK: TimeDelta = TimeDelta::hours(36);
 
@@ -50,6 +52,8 @@ impl<'a> Scope<'a> {
 pub struct Item {
     pub item_key: String,
     pub fingerprint: String,
+    /// The address it was found at.
+    pub url: String,
     pub options: Value,
     pub lastmod: Option<String>,
     pub title: Option<String>,
@@ -67,6 +71,7 @@ pub struct Pending {
     pub lastmod: Option<String>,
     /// The job holding the bundle and figures (an unchanged page's earlier job).
     pub job_id: Uuid,
+    /// When the origin was asked for it: of two reads the later request has the newer state.
     pub fetched_at: DateTime<Utc>,
     /// Read with a credential.
     #[serde(default)]
@@ -115,7 +120,8 @@ fn settled_at(lastmod: &str) -> Option<DateTime<Utc>> {
 /// The page with this item key.
 pub async fn by_key(pool: &PgPool, s: Scope<'_>, item_key: &str) -> Result<Option<Item>> {
     Ok(sqlx::query_as(
-        "SELECT item_key, fingerprint, options, lastmod, title, job_id, fetched_at, signed_in
+        "SELECT item_key, fingerprint, url, options, lastmod, title, job_id, fetched_at,
+                signed_in
          FROM source_items
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4",
     )
@@ -130,7 +136,8 @@ pub async fn by_key(pool: &PgPool, s: Scope<'_>, item_key: &str) -> Result<Optio
 /// The page last delivered for this requested URL.
 pub async fn by_url(pool: &PgPool, s: Scope<'_>, url: &str) -> Result<Option<Item>> {
     Ok(sqlx::query_as(
-        "SELECT item_key, fingerprint, options, lastmod, title, job_id, fetched_at, signed_in
+        "SELECT item_key, fingerprint, url, options, lastmod, title, job_id, fetched_at,
+                signed_in
          FROM source_items
          WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND url = $4
          ORDER BY fetched_at DESC LIMIT 1",
@@ -218,6 +225,169 @@ pub async fn record(
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// Orders the deliveries and event removals of one page: whoever holds this lock has the last word
+/// until the transaction ends. A page strata does not have yet has no row to lock.
+pub async fn lock_page(
+    pool: &PgPool,
+    s: Scope<'_>,
+    item_key: &str,
+) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "page {} {} {} {item_key}",
+            s.tenant, s.store_id, s.source_id
+        ))
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// A newer state of a page than the one at hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Newer {
+    Delivered(Uuid),
+    Removed,
+}
+
+/// Whether the origin was asked for the page later than `p` was read, by a run that is through
+/// with it: delivering `p` would bring back an older state. Ask under [`lock_page`].
+pub async fn superseded(pool: &PgPool, s: Scope<'_>, p: &Pending) -> Result<Option<Newer>> {
+    let (document, removed): (Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT (SELECT document_id FROM source_items
+                 WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4
+                   AND fetched_at > $5),
+                EXISTS (SELECT 1 FROM source_removals
+                        WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4
+                          AND observed_at > $5)",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(&p.item_key)
+    .bind(p.fetched_at)
+    .fetch_one(pool)
+    .await?;
+    Ok(match (document, removed) {
+        (Some(id), _) => Some(Newer::Delivered(id)),
+        (None, true) => Some(Newer::Removed),
+        (None, false) => None,
+    })
+}
+
+/// The two addresses of a known page.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Address {
+    pub item_key: String,
+    pub url: String,
+    pub signed_in: Option<bool>,
+}
+
+/// The known pages that have one of `urls` as an address.
+pub async fn addresses(pool: &PgPool, s: Scope<'_>, urls: &[String]) -> Result<Vec<Address>> {
+    Ok(sqlx::query_as(
+        "SELECT item_key, url, signed_in FROM source_items
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3
+           AND (url = ANY($4) OR item_key = ANY($4))
+         ORDER BY item_key",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(urls)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// A known page that answered 404 / 410 to an event's run.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct GoneForEvent {
+    pub item_key: String,
+    pub observed_at: DateTime<Utc>,
+    /// The answer proves it (`pipeline::events`).
+    pub proven: bool,
+}
+
+/// The known pages that are gone according to event job `parent`, but for those read again since.
+pub async fn gone_for_event(
+    pool: &PgPool,
+    s: Scope<'_>,
+    parent: &Job,
+) -> Result<Vec<GoneForEvent>> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM (
+           SELECT i.item_key, i.fetched_at, (a.output->>'at')::timestamptz AS observed_at,
+                  CASE WHEN c.source ? 'auth'
+                    THEN i.signed_in IS TRUE AND cardinality(i.walks) <= 1
+                         AND c.source->>'removed' = 'true'
+                    ELSE i.signed_in IS FALSE END AS proven
+           FROM ingest_jobs c
+           JOIN ingest_steps a ON a.job_id = c.id AND a.kind = 'acquire'
+                AND a.status = 'completed' AND a.output->>'gone' = 'true'
+           JOIN source_items i ON i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3
+                AND i.item_key = c.source->>'url'
+           WHERE c.parent_job_id = $4 AND c.tenant = $1) g
+         WHERE fetched_at < observed_at ORDER BY item_key",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(parent.id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Locks a page that an event found gone at `observed_at` for its removal, and notes that moment
+/// for whoever read the page before it. `None` when it was read again since.
+pub async fn lock_if_older(
+    pool: &PgPool,
+    s: Scope<'_>,
+    item_key: &str,
+    observed_at: DateTime<Utc>,
+) -> Result<Option<Transaction<'static, Postgres>>> {
+    let mut tx = lock_page(pool, s, item_key).await?;
+    let there: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM source_items
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3 AND item_key = $4
+           AND fetched_at < $5 FOR UPDATE",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(item_key)
+    .bind(observed_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if there.is_none() {
+        return Ok(None);
+    }
+    sqlx::query(
+        "DELETE FROM source_removals
+         WHERE tenant = $1 AND store_id = $2 AND source_id = $3
+           AND observed_at < now() - make_interval(days => $4)",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(REMOVAL_NOTE_DAYS)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO source_removals (tenant, store_id, source_id, item_key, observed_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (tenant, store_id, source_id, item_key) DO UPDATE SET
+           observed_at = greatest(source_removals.observed_at, EXCLUDED.observed_at)",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(item_key)
+    .bind(observed_at)
+    .execute(&mut *tx)
+    .await?;
+    Ok(Some(tx))
 }
 
 /// Which of the pages at `urls` are known: their item keys.
@@ -541,6 +711,7 @@ mod tests {
         Item {
             item_key: "https://a.example/".into(),
             fingerprint: String::new(),
+            url: "https://a.example/x".into(),
             options: Value::Null,
             lastmod: Some(lastmod.into()),
             title: None,

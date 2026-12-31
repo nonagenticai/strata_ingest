@@ -41,6 +41,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use chrono::Utc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::detect::Detected;
+use super::events;
 use super::page_images::inline_page_images;
 use super::retract::WalkEnd;
 use super::site_auth;
@@ -57,13 +59,14 @@ use super::{Ctx, original_key};
 use crate::db::artifacts;
 use crate::db::jobs::{self, Job, NewChild};
 use crate::db::source_items::{self, Scope};
+use crate::db::source_sitemaps;
 use crate::db::steps::{ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
 use crate::infra::storage::StorageError;
 use crate::infra::webscraper::{PAGE_GONE, SITE_UNAVAILABLE, SOURCE_AUTH, ScrapeOpts};
 use crate::limits::{
-    CRAWL_MAX_LINKS_PER_PAGE, MAX_ASKED_PER_RUN, SITEMAP_MAX_BYTES, SITEMAP_MAX_CHILD_SITEMAPS,
-    SITEMAP_MAX_ENTRIES, SITEMAP_MAX_FETCHES, SITEMAP_MAX_LEVELS,
+    CRAWL_MAX_LINKS_PER_PAGE, MAX_ASKED_PER_RUN, SITEMAP_KEEP_BYTES, SITEMAP_MAX_BYTES,
+    SITEMAP_MAX_CHILD_SITEMAPS, SITEMAP_MAX_ENTRIES, SITEMAP_MAX_FETCHES, SITEMAP_MAX_LEVELS,
 };
 use crate::netguard::{self, ResolveError};
 use crate::providers::ErrorClass;
@@ -143,6 +146,31 @@ impl Discovery {
         digest[..16].iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// Whether this walk may find page `u`: inside its hosts and filters. How deep the page is and
+    /// how many pages there are does not matter here.
+    pub fn covers(&self, u: &url::Url) -> bool {
+        match self {
+            Discovery::Crawl(c) => {
+                host_allowed(u, &c.allowed_domains)
+                    && !skipped_resource(u)
+                    && !(c.auth.is_some() && site_auth::is_logout(u))
+            }
+            // A sitemap may list any host; an event may not.
+            Discovery::Sitemap(c) => {
+                let host = url::Url::parse(&c.url).ok();
+                host.is_some_and(|m| m.host() == u.host()) && wanted(u.as_str(), c)
+            }
+        }
+    }
+
+    /// Whether it reads its pages with a credential.
+    pub fn signs_in(&self) -> bool {
+        match self {
+            Discovery::Crawl(c) => c.auth.is_some(),
+            Discovery::Sitemap(c) => c.auth.is_some(),
+        }
+    }
+
     /// A child's source for page `url`.
     fn page_source(&self, parent: Uuid, url: &str) -> Value {
         let (from, auth, marker) = match self {
@@ -213,6 +241,9 @@ pub async fn discover(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let parent = jobs::job(&ctx.pool, step.tenant, step.job_id)
         .await
         .map_err(internal)?;
+    if parent.source["kind"] == events::KIND {
+        return events::discover(ctx, step, &parent).await;
+    }
     let d: Discovery = serde_json::from_value(parent.source.clone()).map_err(|e| {
         err(
             ErrorClass::InvalidRequest,
@@ -261,6 +292,7 @@ async fn ask_directly(
             source: json!({
                 "kind": "url", "url": url, "parent_job_id": parent.id, "asked": true,
             }),
+            like: None,
         });
     }
     jobs::add_children(&ctx.pool, step, parent, &children, None)
@@ -280,7 +312,7 @@ const SKIPPED_SUFFIXES: [&str; 28] = [
 ];
 
 /// `u` without its fragment.
-fn normalize(u: &url::Url) -> url::Url {
+pub fn normalize(u: &url::Url) -> url::Url {
     let mut u = u.clone();
     u.set_fragment(None);
     u
@@ -405,7 +437,11 @@ async fn crawl(
                     &ctx.pool,
                     step,
                     parent,
-                    &[NewChild { id: child, source }],
+                    &[NewChild {
+                        id: child,
+                        source,
+                        like: None,
+                    }],
                     Some((rkey.as_str(), body.as_str())),
                 )
                 .await
@@ -483,7 +519,7 @@ async fn crawl(
 }
 
 /// What [`page_host`] found.
-enum HostCheck {
+pub(super) enum HostCheck {
     Public,
     /// A non-public address (or not a URL at all): never scraped.
     Unsafe,
@@ -493,7 +529,7 @@ enum HostCheck {
 /// Resolves a crawl page's host with the structured-source guard ([`netguard::resolve_public`],
 /// the deployment's [`netguard::Resolution`]): only a host whose every address is public is
 /// scraped. `check_url` (syntax, internal names, IP literals) already passed.
-async fn page_host(ctx: &Ctx, page: &str) -> HostCheck {
+pub(super) async fn page_host(ctx: &Ctx, page: &str) -> HostCheck {
     let Ok(u) = url::Url::parse(page) else {
         return HostCheck::Unsafe;
     };
@@ -537,6 +573,7 @@ async fn scrape_page(
         final_url: None,
         error: Some(code.to_string()),
     };
+    let asked_at = Utc::now();
     let page = match ctx.webscraper.scrape_with(url, &opts).await {
         Ok(p) => p,
         // Without its start page there is no crawl.
@@ -582,6 +619,7 @@ async fn scrape_page(
         Ok(up) => json!({
             "bytes": size, "scan": up.verdict().as_str(), "final_url": page.final_url,
             "title": page.title, "images": report, "fingerprint": fingerprint,
+            "fetched_at": asked_at,
         }),
         // Nothing was stored; the child is rejected as `infected` by its Acquire.
         Err(StorageError::Infected(signature)) => json!({
@@ -766,6 +804,8 @@ struct Walk {
     queued: usize,
     /// Sitemap documents fetched (≤ [`SITEMAP_MAX_FETCHES`]).
     fetched: usize,
+    /// Those of them that answered 304 Not Modified.
+    unchanged: usize,
     /// Nested sitemaps not followed: past a cap or the nesting depth, refused, gone or broken.
     skipped: usize,
     /// `<loc>`s read over all documents.
@@ -816,22 +856,46 @@ impl Walk {
     }
 }
 
-/// Fetches one sitemap document with the guarded fetcher.
+/// Fetches one sitemap document with the guarded fetcher; whether it is the one read before. For a
+/// source, what was read without a credential is kept, and asked for again only when it changed.
 async fn fetch_sitemap(
     ctx: &Ctx,
     parent: &Job,
     cfg: &SitemapConfig,
     url: &url::Url,
-) -> Result<bytes::Bytes, StepError> {
+) -> Result<(bytes::Bytes, bool), StepError> {
+    let scope = Scope::of(parent).filter(|_| cfg.auth.is_none());
+    let held = match scope {
+        Some(s) => source_sitemaps::get(&ctx.pool, s, url.as_str())
+            .await
+            .map_err(internal)?,
+        None => None,
+    };
     let (auth, u) = (cfg.auth.as_deref(), url.as_str());
     let auth = match site_auth::header_for(ctx, parent.tenant, parent.id, auth, u).await? {
         Some((name, value)) => Auth::Header(name, value),
         None => Auth::None,
     };
-    let fetched = fetch::fetch(url, &auth, &ctx.source_fetch)
+    let known = held.as_ref().map(|h| &h.known);
+    let fetched = fetch::fetch_if_changed(url, &auth, &ctx.source_fetch, known)
         .await
         .map_err(|e| e.step_error())?;
-    Ok(fetched.body)
+    match (fetched, held) {
+        (Some(f), _) => {
+            if let Some(s) = scope
+                && !f.validators.is_empty()
+                && f.body.len() <= SITEMAP_KEEP_BYTES
+            {
+                source_sitemaps::put(&ctx.pool, s, url.as_str(), &f)
+                    .await
+                    .map_err(internal)?;
+            }
+            Ok((f.body, false))
+        }
+        (None, Some(h)) => Ok((h.body.into(), true)),
+        // Only a conditional request is answered so.
+        (None, None) => Err(invalid_sitemap("the sitemap answered 304 Not Modified")),
+    }
 }
 
 /// Inflates and parses one document into `walk`, off the async runtime; hands `walk` back with
@@ -880,7 +944,8 @@ async fn sitemap(
         // The root sitemap decides the job; a nested one that is gone or broken is skipped
         // (URLs read before a parse error are kept), unless the failure is worth retrying.
         let parsed = match fetch_sitemap(ctx, parent, cfg, &map).await {
-            Ok(body) => {
+            Ok((body, same)) => {
+                walk.unchanged += usize::from(same);
                 let (w, parsed) = read_sitemap(walk, body, level, cfg).await?;
                 walk = w;
                 parsed
@@ -919,6 +984,7 @@ async fn sitemap(
             NewChild {
                 id: child_id(parent.id, u),
                 source,
+                like: None,
             }
         })
         .collect();
@@ -934,6 +1000,7 @@ async fn sitemap(
             "urls": walk.urls.len(),
             "children_created": created,
             "sitemaps_fetched": walk.fetched,
+            "sitemaps_unchanged": walk.unchanged,
             "sitemaps_queued": walk.queued,
             "sitemaps_skipped": walk.skipped,
             "locs_read": walk.locs_read,

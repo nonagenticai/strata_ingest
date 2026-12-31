@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -37,7 +37,7 @@ use super::{
 use crate::db::artifacts;
 use crate::db::assets::{self, AssetKind, NewAsset};
 use crate::db::jobs::{self, Job};
-use crate::db::source_items::{self, Item, Pending, Scope};
+use crate::db::source_items::{self, Item, Newer, Pending, Scope};
 use crate::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
 use crate::infra::docling::{DoclingOpts, PAGE_BREAK, PageStat};
@@ -95,6 +95,9 @@ enum Source {
         /// (`discover::ask_directly`), and never delivered.
         #[serde(default)]
         asked: bool,
+        /// Its origin announced the page (`pipeline::events`).
+        #[serde(default)]
+        event: bool,
     },
     /// A crawl / sitemap parent: its steps are Discover and Retract (`pipeline::discover`).
     Crawl {
@@ -129,6 +132,9 @@ struct Prefetched {
     /// `source_items::fingerprint` of the page.
     #[serde(default)]
     fingerprint: Option<String>,
+    /// When the crawl asked for the page. Unknown for one stored by an earlier version.
+    #[serde(default = "Utc::now")]
+    fetched_at: DateTime<Utc>,
 }
 
 /// What a crawl child's Acquire found of its prefetched original.
@@ -226,16 +232,17 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             marker,
             parent_job_id,
             asked,
+            event,
         } => {
             let scope = Scope::of(&job);
-            let pending = |final_url: &str, fingerprint: String| {
+            let pending = |final_url: &str, fingerprint: String, fetched_at| {
                 Some(Pending {
                     item_key: source_items::item_key(final_url)?,
                     url: url.clone(),
                     fingerprint,
                     lastmod: lastmod.clone(),
                     job_id: job.id,
-                    fetched_at: Utc::now(),
+                    fetched_at,
                     signed_in: Some(auth.is_some()),
                 })
             };
@@ -266,8 +273,8 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 Reuse::Stored(output) => {
                     let page = prefetched
                         .as_ref()
-                        .and_then(|p| pending(&p.final_url, p.fingerprint.clone()?));
-                    if let Some(out) = compare(ctx, step, &job, page).await? {
+                        .and_then(|p| pending(&p.final_url, p.fingerprint.clone()?, p.fetched_at));
+                    if let Some(out) = compare(ctx, step, &job, page, event).await? {
                         return Ok(out);
                     }
                     return Ok((
@@ -285,10 +292,14 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 link_query: None,
                 header,
             };
+            let asked_at = Utc::now();
             let page = match (ctx.webscraper.scrape_with(&url, &opts).await, parent_job_id) {
                 // The parent's Retract step reads this output and removes the page.
                 (Err(e), Some(_)) if e.code == PAGE_GONE => {
-                    return Ok((done(json!({ "gone": true, "url": url })), vec![]));
+                    return Ok((
+                        done(json!({ "gone": true, "url": url, "at": asked_at })),
+                        vec![],
+                    ));
                 }
                 // Whatever else the site answers, the page is not known to be gone.
                 (Err(e), _)
@@ -317,7 +328,8 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 return Err(too_large(size, max));
             }
             let print = source_items::fingerprint(page.title.as_deref(), &markdown);
-            if let Some(out) = compare(ctx, step, &job, pending(&page.final_url, print)).await? {
+            let read = pending(&page.final_url, print, asked_at);
+            if let Some(out) = compare(ctx, step, &job, read, event).await? {
                 return Ok(out);
             }
             let mime = Detected::Markdown.mime();
@@ -368,18 +380,26 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
 /// Notes `page` as the page this job delivers (`meta.item`). When it is the page last delivered,
 /// with the same options, returns Acquire's result for it ([`redeliver`]). `None`: the page goes
 /// through the pipeline. A job without a source, or a page without a key, is never compared.
+/// `event`: the page keeps the address and `<lastmod>` a walk found it with, by which the next one
+/// knows it.
 async fn compare(
     ctx: &Ctx,
     step: &ClaimedStep,
     job: &Job,
     page: Option<Pending>,
+    event: bool,
 ) -> Result<Option<(StepOutput, Vec<(StepKind, String, Value)>)>, StepError> {
-    let (Some(scope), Some(page)) = (Scope::of(job), page) else {
+    let (Some(scope), Some(mut page)) = (Scope::of(job), page) else {
         return Ok(None);
     };
-    if let Some(item) = source_items::by_key(&ctx.pool, scope, &page.item_key)
+    let item = source_items::by_key(&ctx.pool, scope, &page.item_key)
         .await
-        .map_err(internal)?
+        .map_err(internal)?;
+    if let Some(item) = item.as_ref().filter(|_| event) {
+        page.url.clone_from(&item.url);
+        page.lastmod.clone_from(&item.lastmod);
+    }
+    if let Some(item) = item
         && item.fingerprint == page.fingerprint
         && let Some(out) = redeliver(ctx, step, job, &item, page.clone(), "content").await?
     {
@@ -2586,11 +2606,19 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let knowledge = knowledge.or_else(|| job.meta.get(crate::reingest::KNOWLEDGE_META).cloned());
     // The caller's topic_keys / supersedes / provenance (job `meta`); a copy's own win.
     let knowledge = crate::doc_fields::with_job_fields(&job.meta, knowledge);
+    // A page of an event joins the source's current run: a caller that deletes the documents of
+    // earlier runs must not delete it.
+    let scope = Scope::of(&job);
+    let current_run = match scope.filter(|_| job.source["event"] == true) {
+        Some(scope) => jobs::latest_run(&ctx.pool, scope).await.map_err(internal)?,
+        None => None,
+    };
     // A copy keeps its source document's run (`knowledge.source_run`), else the job's.
     let source_run = knowledge
         .as_ref()
         .and_then(|k| k.get("source_run"))
         .and_then(Value::as_str)
+        .or(current_run.as_deref())
         .or_else(|| job.meta.get("source_run").and_then(Value::as_str));
     // The page of a url job (`compare`), else a record's own key, else a copied document's.
     let page: Option<Pending> = job
@@ -2609,7 +2637,35 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         metadata: metadata.as_ref(),
         knowledge: knowledge.as_ref(),
     };
-    let sync = Scope::of(&job).zip(page.as_ref());
+    let sync = scope.zip(page.as_ref());
+    // Held until the page is delivered and recorded, or the step ends in an error.
+    let _last_word = match sync {
+        Some((scope, page)) => Some(
+            source_items::lock_page(&ctx.pool, scope, &page.item_key)
+                .await
+                .map_err(internal)?,
+        ),
+        None => None,
+    };
+    if let Some((scope, page)) = sync
+        && let Some(newer) = source_items::superseded(&ctx.pool, scope, page)
+            .await
+            .map_err(internal)?
+    {
+        let document = match newer {
+            Newer::Delivered(id) => {
+                steps::append_document_id(&ctx.pool, step, id)
+                    .await
+                    .map_err(internal)?;
+                Some(id)
+            }
+            Newer::Removed => None,
+        };
+        return Ok((
+            done(json!({ "superseded": true, "document_id": document, "source": source })),
+            vec![],
+        ));
+    }
     let known = match sync {
         Some((scope, page)) => source_items::touch(&ctx.pool, scope, &page.item_key)
             .await

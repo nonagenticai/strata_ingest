@@ -1,4 +1,5 @@
-//! Bearer token check (`STRATA_INGEST_API_TOKENS`) in front of every route except `/health`.
+//! Bearer token check (`STRATA_INGEST_API_TOKENS`) in front of every route except `/health`
+//! and a source's events, which are signed instead (`api::source_events`).
 //! The matched token decides the caller's tenant, handed to handlers as a [`Tenant`] extension.
 //!
 //! As strata_rag: tokens are compared as SHA-256 digests with `subtle`'s constant-time equality,
@@ -34,7 +35,7 @@ use uuid::Uuid;
 
 use crate::config::{LicenceCfg, Secret};
 
-/// The only path served without a token (matched exactly).
+/// The only path behind this check that is served without a token (matched exactly).
 pub const PUBLIC_PATH: &str = "/health";
 
 const UNAUTHORIZED_MESSAGE: &str = "missing or invalid bearer token";

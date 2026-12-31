@@ -9,7 +9,8 @@ granite-docling VLM host, or the per-page router when configured — captions ar
 `unsupported_no_provider`); a step that needs a provider its tenant no longer has fails `provider_not_configured`.
 
 ## API (port 9135)
-Every route except `GET /health` needs `Authorization: Bearer <token>`; the token decides the tenant.
+Every route except `GET /health` needs `Authorization: Bearer <token>`; the token decides the tenant. The events of a
+source are signed with a key instead (below).
 With `STRATA_INGEST_LICENSE_INTROSPECT_URL` set, a bearer matching no static token is checked as a licence token
 (licences service `POST /license/introspect`): it must be active for an app in `STRATA_INGEST_LICENSE_APP_KEYS`, and the
 licence's tenant is the caller's tenant. A disagreeing `X-Tenant-Id` is 403 `tenant_mismatch`; an invalid licence 401; an active licence of another app 403 `licence_app_not_allowed`;
@@ -39,6 +40,7 @@ curl -H "$H" -X POST localhost:9135/api/ingest/jobs/$JOB/retry                  
 curl -H "$H" localhost:9135/api/tenant/providers                                  # the tenant's providers (below)
 curl -H "$H" -X PUT localhost:9135/api/tenant/providers -H 'Content-Type: application/json' -d @providers.json
 curl -H "$H" -X POST localhost:9135/api/tenant/providers/test -H 'Content-Type: application/json' -d @draft.json  # probe, stores nothing
+curl -H "$H" -H 'Content-Type: application/json' -d '{"store_id":"'$STORE'"}' localhost:9135/api/sources/src-3/event-keys  # a key for the source's origin (below)
 curl localhost:9135/health   # always 200: {"status":"ok"|"degraded","db","storage","docling","strata",...}
 ```
 A multipart upload while 8 others are in progress gets `503 {"error":{"code":"busy"}}` with `Retry-After: 30`.
@@ -225,7 +227,9 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   sitemap documents, ≤ 49 nested sitemaps queued in all — further index entries are counted in `sitemaps_skipped`,
   a broken nested sitemap skipped); filters, the url-job guard, dedup, `max_urls`. Parsing streams: a document stops
   being read at 50 000 `<loc>`s or as soon as `max_urls` URLs are accepted, and only accepted URLs are kept
-  (`locs_read`, `sitemaps_truncated` in the step output). Children scrape their pages themselves.
+  (`locs_read`, `sitemaps_truncated` in the step output). For a job with a `source_id` and no credential, a sitemap up
+  to 5 MiB that came with an `ETag` or `Last-Modified` is kept and asked for with a conditional request next time
+  (`sitemaps_unchanged` counts the 304 answers). Children scrape their pages themselves.
 - **Syncing again** (jobs with a `source_id`): a page's identity is its final URL (`item_key` at strata), so a changed
   page replaces its document in place, under the same id. An unchanged page (same title, content and job options as
   last delivered, table `source_items`) goes straight to `deliver` with its earlier bundle: nothing is converted,
@@ -276,6 +280,43 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   failed, rejected, cancelled, deleting}}` and `child_job_ids` (oldest first, at most 1000). Cancelling a parent
   (`POST …/{id}/cancel`) stops discovery and cancels its queued and running children in the same transaction; children
   that already ended keep their status. Deleting a parent deletes its children (all must have ended).
+
+### Source events (`/api/sources/{id}/events`)
+The origin of a source says which pages changed or went, and only those are read, at once and before any crawl backlog.
+1. The tenant makes a signing key: `POST /api/sources/{id}/event-keys` `{"store_id"}` → `201` `{"key_id", "store_id",
+   "secret"}`. The secret is shown this once and stored sealed (without the provider key setting:
+   `503 provider_key_unconfigured`). `GET` lists the keys without secrets (`created_at`, `last_used_at`);
+   `DELETE …/event-keys/{key_id}` → `204` ends one at once. To rotate: make a second key, switch the origin, delete the
+   first. A source has at most 4 (`409 conflict`). `{id}` is the `source_id` of its jobs.
+2. The origin posts an event, without a bearer token:
+```sh
+BODY='{"event_id":"8412","changed":["https://example.org/docs/a"],"removed":["https://example.org/docs/b"]}'
+T=$(date +%s); SIG=$(printf '%s.%s' "$T" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -r | cut -d' ' -f1)
+curl -H "X-Strata-Key: $KEY_ID" -H "X-Strata-Timestamp: $T" -H "X-Strata-Signature: v1=$SIG" -d "$BODY" localhost:9135/api/sources/src-3/events
+```
+- The signature is the HMAC-SHA256 of `{timestamp}.{body}` with the secret, as hex. A missing or wrong one, or a key of
+  another source, is `401 unauthorized`; a right one more than 300 s off this clock `401 event_expired`.
+- An event names 1..=50 pages (`400` otherwise) in at most 256 KiB (`413`). `202` when it is new, `200` when the same
+  event was accepted in the last 7 days: nothing is started then, and the answer says how far it is. Sending it again is
+  how the origin follows it. An `event_id` used for other pages is `409 conflict`. To have a page read again, send a new
+  event. With 50 events of the source still open: `503 busy` with `Retry-After`; the event is not recorded.
+- The answer: `{"event_id", "job_id", "status", "items": [{"url", "status", "error"?}], "refused": [{"url", "reason"}],
+  "held"?, "error"?}`. A page is `queued`, `running`, `delivered`, `gone`, `kept` (it answered 404 / 410, but the source
+  still has it: held, or not proven) or `failed` / `rejected` / `cancelled` with its error. The job is listed like any
+  other, with kind `events`.
+- A page must belong to the source: one it has, or one inside `allowed_domains` of a crawl, or on the host and inside
+  `include` / `exclude` of a sitemap that ran under this `source_id`. Others are in `refused`; when none is left:
+  `422 out_of_scope`. Every page's host must resolve to public addresses, as in a crawl.
+- An event says where to look, not what is true. Pages named under `changed` and `removed` are both read; an unchanged
+  one is not converted or embedded again, and only a 404 / 410 at the page's own address removes it, by the rules above
+  (one read with a credential goes only when named under `removed`).
+- A run that read a page before the event did, and delivers it after, changes nothing (`superseded` in its deliver
+  output): the later read counts, whatever the order of events and runs.
+- Removals of all events of the last 24 hours count together against `MAX_REMOVAL_PERCENT` of the source's pages. Past
+  it (and past 2 pages) an event removes nothing and answers `held`; a crawl or sitemap with `accept_removals` settles it.
+- Pages behind a login: a run's credential is not kept, so the event must bring one, as in a url request (`auth` and
+  `credentials`, for pages of one origin). An event that lacks it is refused as a whole with `409 credential_required`,
+  which names the pages, and is not recorded: send it again with the credential, or without those pages.
 
 ### Tenant providers (`/api/tenant/providers`, spec §4.1 — same contract as strata_rag's)
 Each tenant registers its own commercial providers (care-bus provisions them). `PUT` replaces the whole set:

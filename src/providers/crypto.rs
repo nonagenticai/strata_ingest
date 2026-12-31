@@ -68,6 +68,20 @@ fn source_aad(tenant: Uuid, job: Uuid) -> Vec<u8> {
     v
 }
 
+/// The associated data of a source's event signing secret.
+fn event_key_aad(tenant: Uuid, key: Uuid) -> Vec<u8> {
+    let mut v = tenant.as_bytes().to_vec();
+    v.extend_from_slice(key.as_bytes());
+    v.extend_from_slice(b"source_event_key");
+    v
+}
+
+/// A new secret: 32 random bytes in hex.
+pub fn random_secret() -> Secret {
+    let bytes = <[u8; 32]>::generate();
+    Secret::new(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
 /// The 32 key bytes of a `STRATA_INGEST_PROVIDER_KEY` value. Errors name the variable, never
 /// the value.
 pub fn decode_key(raw: &str) -> Result<[u8; 32]> {
@@ -133,6 +147,18 @@ impl KeyCipher {
     pub fn open_source(&self, tenant: Uuid, job: Uuid, sealed: &Sealed) -> Result<Secret> {
         self.open_aad(&source_aad(tenant, job), sealed, || {
             format!("the credential of job {job} does not decrypt with {KEY_ENV}")
+        })
+    }
+
+    /// Seals the secret of event signing key `key` (`source_event_keys`).
+    pub fn seal_event_key(&self, tenant: Uuid, key: Uuid, secret: &Secret) -> Result<Sealed> {
+        self.seal_aad(&event_key_aad(tenant, key), secret)
+    }
+
+    /// The secret sealed by [`KeyCipher::seal_event_key`] for exactly `(tenant, key)`.
+    pub fn open_event_key(&self, tenant: Uuid, key: Uuid, sealed: &Sealed) -> Result<Secret> {
+        self.open_aad(&event_key_aad(tenant, key), sealed, || {
+            format!("the secret of event key {key} does not decrypt with {KEY_ENV}")
         })
     }
 
@@ -234,6 +260,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!err.contains("sk-store") && err.contains(KEY_ENV), "{err}");
+    }
+
+    #[test]
+    fn an_event_key_opens_for_its_tenant_and_id_and_never_as_a_credential() {
+        let c = KeyCipher::new(&test_key());
+        let secret = random_secret();
+        assert_eq!(secret.expose().len(), 64);
+        assert_ne!(secret.expose(), random_secret().expose());
+        let s = c.seal_event_key(t(1), t(5), &secret).unwrap();
+        let opened = c.open_event_key(t(1), t(5), &s).unwrap();
+        assert_eq!(opened.expose(), secret.expose());
+        assert!(c.open_event_key(t(2), t(5), &s).is_err());
+        assert!(c.open_event_key(t(1), t(6), &s).is_err());
+        assert!(c.open_source(t(1), t(5), &s).is_err());
     }
 
     #[test]

@@ -145,6 +145,24 @@ pub const REMOVAL_ALWAYS_ALLOWED: usize = 2;
 /// others.
 pub const MAX_ASKED_PER_RUN: i64 = 100;
 
+/// Signed events (`api::source_events`): pages one event may name, and its body.
+pub const EVENT_MAX_ITEMS: usize = 50;
+pub const EVENT_MAX_BYTES: usize = 256 * 1024;
+/// How far an event's timestamp may be from this clock, either way.
+pub const EVENT_MAX_SKEW_S: i64 = 300;
+/// How long an accepted event is remembered. Its timestamp is refused long before that; this is
+/// for an origin that signs the same event again.
+pub const EVENT_REPLAY_DAYS: i32 = 7;
+/// Signing keys per source: two for a rotation, and some to spare for a second sender.
+pub const EVENT_MAX_KEYS: i64 = 4;
+/// Events of one source that may be waiting or running at once.
+pub const EVENT_MAX_OPEN: i64 = 50;
+/// The removals of a source's events within this time count together
+/// (`source_events::weigh_removals`).
+pub const EVENT_REMOVALS_HOURS: i32 = 24;
+/// The largest sitemap kept for a conditional request.
+pub const SITEMAP_KEEP_BYTES: usize = 5 * 1024 * 1024;
+
 /// The run ceiling of a step of `kind`.
 pub fn step_deadline(kind: crate::db::steps::StepKind) -> std::time::Duration {
     use crate::db::steps::StepKind;

@@ -389,9 +389,9 @@ pub(crate) async fn settle_cancelling(tx: &mut PgConnection, job_id: Uuid) -> Re
 
 /// Claims a runnable step: pending, due, of a queued/running job, of a kind this binary knows (a
 /// newer one may have enqueued another during a rollout), and with every lower-stage step of its
-/// job completed or skipped (a Retract also waits for its job's children). Among those, a step of
-/// the job with the fewest running steps wins, then the oldest (`run_after`, `id`): jobs take
-/// turns instead of FIFO across all jobs. Leases it for `LEASE_S`, bumps `attempt`, and marks the
+/// job completed or skipped (a Retract also waits for its job's children). Among those, one step of
+/// a source event at a time comes first; then a step of the job with the fewest running steps wins,
+/// then the oldest (`run_after`, `id`): jobs take turns instead of FIFO across all jobs. Leases it for `LEASE_S`, bumps `attempt`, and marks the
 /// job `running`. `None` when nothing is runnable. Expired leases are reaped first
 /// (see `reap_expired`); `max_attempts` is `Limits.max_attempts`.
 pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<ClaimedStep>> {
@@ -408,9 +408,15 @@ pub async fn claim_next(pool: &PgPool, max_attempts: i32) -> Result<Option<Claim
              AND (s.kind <> 'retract' OR NOT EXISTS (
                    SELECT 1 FROM ingest_jobs c WHERE c.parent_job_id = s.job_id
                      AND c.status IN ('queued','running','cancelling')))
+           -- A page its origin announced does not wait behind a whole crawl, but such steps jump the
+           -- queue one at a time, so that events cannot starve the rest either.
+           ORDER BY ((j.source->>'kind' = 'events' OR j.source ? 'event') AND NOT EXISTS (
+                      SELECT 1 FROM ingest_steps r JOIN ingest_jobs e ON e.id = r.job_id
+                      WHERE r.status = 'running'
+                        AND (e.source->>'kind' = 'events' OR e.source ? 'event'))) DESC,
            -- Fairness (rulings R36): the job with the fewest running steps first, so one big
            -- document's backlog (250 OcrPages steps) cannot starve every other tenant's job.
-           ORDER BY (SELECT count(*) FROM ingest_steps r
+           (SELECT count(*) FROM ingest_steps r
                      WHERE r.job_id = s.job_id AND r.status = 'running'),
                     s.run_after, s.id
            FOR UPDATE OF s SKIP LOCKED

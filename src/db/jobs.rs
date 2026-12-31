@@ -1,7 +1,7 @@
 //! Ingest jobs: create (with its first step), read, list, cancel, retry, delete. Every read and
 //! write is scoped by tenant; another tenant's job is `NotFound`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -11,6 +11,7 @@ use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::db::source_credentials::{self, Stored};
+use crate::db::source_items::Scope;
 use crate::db::steps::{self, ClaimedStep, StepKind};
 use crate::error::{IngestError, Result};
 use crate::limits::MAX_CHILD_IDS;
@@ -98,7 +99,7 @@ pub const JOB_STATUSES: [&str; 8] = [
 ];
 
 /// Source kinds whose job is a parent: its Discover step creates url child jobs.
-pub const PARENT_KINDS: [&str; 2] = ["crawl", "sitemap"];
+pub const PARENT_KINDS: [&str; 3] = ["crawl", "sitemap", "events"];
 
 /// The `ingest_jobs` columns `job_from_row` reads (a macro so queries stay `&'static str`).
 macro_rules! job_columns {
@@ -207,15 +208,37 @@ async fn create_first(
     first: StepKind,
     credential: Option<&Stored>,
 ) -> Result<Uuid> {
-    check_ids(id, &new)?;
     let mut tx = pool.begin().await?;
-    insert_job(&mut tx, id, &new, meta, "queued", None).await?;
-    if let Some(c) = credential {
-        source_credentials::insert(&mut tx, id, c).await?;
-    }
-    steps::enqueue(&mut tx, id, first, "", Value::Object(Default::default())).await?;
+    create_first_in(&mut tx, id, &new, meta, first, credential).await?;
     tx.commit().await?;
     Ok(id)
+}
+
+async fn create_first_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    new: &NewJob,
+    meta: &Value,
+    first: StepKind,
+    credential: Option<&Stored>,
+) -> Result<()> {
+    check_ids(id, new)?;
+    insert_job(tx, id, new, meta, "queued", None).await?;
+    if let Some(c) = credential {
+        source_credentials::insert(tx, id, c).await?;
+    }
+    steps::enqueue(tx, id, first, "", Value::Object(Default::default())).await
+}
+
+/// [`create_discovery`] inside the caller's transaction.
+pub(crate) async fn create_discovery_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    new: &NewJob,
+    meta: &Value,
+    credential: Option<&Stored>,
+) -> Result<()> {
+    create_first_in(tx, id, new, meta, StepKind::Discover, credential).await
 }
 
 /// A url child job of a crawl / sitemap parent; `id` is derived from the parent and the page
@@ -225,6 +248,89 @@ pub struct NewChild {
     pub id: Uuid,
     /// `{"kind": "url", "url", "parent_job_id", "prefetched"?}`.
     pub source: Value,
+    /// The job whose options and document fields it takes instead of the parent's.
+    pub like: Option<Like>,
+}
+
+/// What a page of an event takes from the source's own jobs.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Like {
+    pub options: Value,
+    pub meta: Value,
+    pub marker: Option<String>,
+}
+
+/// The newest job of each page of `urls` in the source: its own, or the one of the address the
+/// page was found at.
+pub async fn latest_of_pages(
+    pool: &PgPool,
+    s: Scope<'_>,
+    urls: &[String],
+) -> Result<HashMap<String, Like>> {
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (u.url) u.url, j.options, j.meta, j.source->>'marker' AS marker
+         FROM unnest($4::text[]) AS u(url)
+         LEFT JOIN source_items i ON i.tenant = $1 AND i.store_id = $2 AND i.source_id = $3
+              AND i.item_key = u.url
+         JOIN ingest_jobs j ON j.tenant = $1 AND j.store_id = $2 AND j.meta->>'source_id' = $3
+              AND j.source->>'kind' = 'url' AND j.source->>'url' IN (u.url, i.url)
+              AND NOT j.source ? 'asked'
+         ORDER BY u.url, j.created_at DESC",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .bind(urls)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|r| Ok((r.try_get("url")?, sqlx::FromRow::from_row(r)?)))
+        .collect()
+}
+
+/// The source's newest crawl or sitemap, for a page it has not seen yet.
+pub async fn latest_walk(pool: &PgPool, s: Scope<'_>) -> Result<Option<Like>> {
+    Ok(sqlx::query_as(
+        "SELECT options, meta, source->>'marker' AS marker FROM ingest_jobs
+         WHERE tenant = $1 AND store_id = $2 AND meta->>'source_id' = $3
+           AND source->>'kind' IN ('crawl','sitemap')
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The configurations of the source's crawls and sitemaps: the newest one per start URL.
+pub async fn walks(pool: &PgPool, s: Scope<'_>) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT ON (source->>'kind', source->>'url') source FROM ingest_jobs
+         WHERE tenant = $1 AND store_id = $2 AND meta->>'source_id' = $3
+           AND source->>'kind' IN ('crawl','sitemap')
+         ORDER BY source->>'kind', source->>'url', created_at DESC",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The run the source's documents belong to now: that of its newest job that has one.
+pub async fn latest_run(pool: &PgPool, s: Scope<'_>) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT meta->>'source_run' FROM ingest_jobs
+         WHERE tenant = $1 AND store_id = $2 AND meta->>'source_id' = $3
+           AND meta ? 'source_run' AND NOT source ? 'event'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(s.tenant)
+    .bind(s.store_id)
+    .bind(s.source_id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Creates url children of the step's job (`parent`), in one transaction fenced on the claim
@@ -267,21 +373,28 @@ pub async fn add_children(
             "the parent job is {status}; no more children"
         )));
     }
-    let mut meta = serde_json::Map::new();
-    let inherited = ["source_id", "source_run"]
-        .into_iter()
-        .chain(crate::doc_fields::DOC_FIELD_KEYS);
-    for key in inherited {
-        if let Some(v) = parent.meta.get(key) {
-            meta.insert(key.into(), v.clone());
+    let inherited = |from: &Value| {
+        let mut meta = serde_json::Map::new();
+        let keys = ["source_id", "source_run"]
+            .into_iter()
+            .chain(crate::doc_fields::DOC_FIELD_KEYS);
+        for key in keys {
+            if let Some(v) = from.get(key) {
+                meta.insert(key.into(), v.clone());
+            }
         }
-    }
-    let meta = Value::Object(meta);
+        Value::Object(meta)
+    };
+    let of_parent = inherited(&parent.meta);
     let mut created = 0u64;
     for c in children {
         if c.id.is_nil() {
             return Err(IngestError::InvalidInput("job id must not be nil".into()));
         }
+        let (options, meta) = match &c.like {
+            Some(l) => (&l.options, &inherited(&l.meta)),
+            None => (&parent.options, &of_parent),
+        };
         // clock_timestamp(): children of one transaction keep their order in `created_at`.
         let n = sqlx::query(
             "INSERT INTO ingest_jobs
@@ -293,8 +406,8 @@ pub async fn add_children(
         .bind(parent.tenant)
         .bind(parent.store_id)
         .bind(&c.source)
-        .bind(&parent.options)
-        .bind(&meta)
+        .bind(options)
+        .bind(meta)
         .bind(parent.id)
         .execute(&mut *tx)
         .await?

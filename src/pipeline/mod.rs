@@ -5,6 +5,7 @@ pub mod audio;
 pub mod bundle;
 pub mod detect;
 pub mod discover;
+pub mod events;
 pub mod figures;
 pub mod page_images;
 pub mod retract;
