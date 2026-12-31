@@ -292,7 +292,7 @@ pub async fn holder(
     Ok(sqlx::query_scalar(
         "SELECT j.id FROM ingest_jobs j
          WHERE j.tenant = $1 AND j.store_id = $2 AND j.meta->>'source_id' = $3
-           AND j.document_ids @> ARRAY[$4] AND j.meta->'item'->>'fingerprint' = $5
+           AND j.document_ids @> ARRAY[$4::uuid] AND j.meta->'item'->>'fingerprint' = $5
            AND j.options = $6 AND j.status <> 'deleting'
            AND EXISTS (SELECT 1 FROM ingest_artifacts WHERE job_id = j.id AND key = $7)
          ORDER BY j.created_at DESC LIMIT 1",
