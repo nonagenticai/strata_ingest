@@ -5,7 +5,7 @@
 //! `{status: "existing", id, …}` for a duplicate (same content hash in that leaf), or
 //! `{status: "replaced", id, …}` for an item (`source_id` + `item_key`) whose text changed. Errors are
 //! `{"error": {"code", "message"}}`: 409 `leaf_full` (also `conflict`, `embed_model_mismatch`),
-//! 422 `invalid_target` (router) / `invalid_input`, 413 `payload_too_large`, 404 `not_found`.
+//! 422 `invalid_target` (a router, for a strata whose leaves do not split) / `invalid_input`, 413 `payload_too_large`, 404 `not_found`.
 //! Bearer auth; request bodies are capped at 16 MiB. Every call carries `X-Tenant-Id: <tenant uuid>`
 //! (a bare UUID: the job's / caller's tenant) for strata's tenant scoping (spec §8.6).
 
@@ -329,8 +329,9 @@ impl StrataClient {
             .map_err(|e| upstream(format!("GET documents: unexpected body: {e}")))
     }
 
-    /// Whether leaf `store` holds any document of `source_id`; `None` when strata does not know the
-    /// store.
+    /// Whether `store` lists any document of `source_id`; `None` when strata does not know the
+    /// store. For a router strata lists the leaves it made itself when it split the store, not
+    /// those that somebody else made below it.
     pub async fn holds_source(
         &self,
         tenant: Uuid,
@@ -369,7 +370,7 @@ impl StrataClient {
         Err(api_error("DELETE document", status, &text))
     }
 
-    /// Deletes one item of a source in leaf `store_id` (`DELETE /api/sources/{source_id}/documents`).
+    /// Deletes one item of a source in `store_id` or below it (`DELETE /api/sources/{source_id}/documents`).
     /// strata answers an item it does not hold with success too.
     pub async fn delete_item(
         &self,
@@ -417,7 +418,7 @@ impl StrataClient {
             .any(|p| p.root_id == root && p.published_at.is_some()))
     }
 
-    /// Adds a document to leaf `store_id` for `tenant`, tagged with `origin`. One attempt. A duplicate is
+    /// Adds a document to `store_id` for `tenant`, tagged with `origin`. One attempt. A duplicate is
     /// success.
     pub async fn deliver(
         &self,

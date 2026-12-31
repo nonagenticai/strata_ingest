@@ -269,9 +269,30 @@ struct Held {
     waiting: std::sync::Mutex<HashSet<String>>,
     /// The store was deleted.
     no_store: std::sync::atomic::AtomicBool,
+    /// The store was split: a router now, under the same id.
+    split: std::sync::atomic::AtomicBool,
+    /// This strata takes and removes documents at a leaf only.
+    old: std::sync::atomic::AtomicBool,
+    /// The store that replaced this one: strata refuses removals at the old id.
+    replaced_by: std::sync::Mutex<Option<Uuid>>,
 }
 
 impl Held {
+    /// What an old strata answers for a router.
+    fn refused_router(&self) -> Option<(StatusCode, axum::Json<Value>)> {
+        let on = |b: &std::sync::atomic::AtomicBool| b.load(std::sync::atomic::Ordering::SeqCst);
+        (on(&self.split) && on(&self.old)).then(|| {
+            let message = format!(
+                "store {} is a router; documents can only be added to a leaf",
+                leaf()
+            );
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(json!({"error": {"code": "invalid_target", "message": message}})),
+            )
+        })
+    }
+
     async fn answer_slowly(&self, key: &str) {
         while self.slow.lock().unwrap().contains(key) {
             self.waiting.lock().unwrap().insert(key.to_string());
@@ -289,6 +310,14 @@ async fn delete_item(
     assert_eq!(q["store_id"], leaf().to_string());
     let key = q["item_key"].clone();
     held.removals.lock().unwrap().push(key.clone());
+    if let Some(refused) = held.refused_router() {
+        return refused.into_response();
+    }
+    if let Some(new) = *held.replaced_by.lock().unwrap() {
+        let message = format!("store {} was replaced by store {new}", leaf());
+        let body = json!({"error": {"code": "conflict", "message": message}});
+        return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+    }
     if held.refuses.lock().unwrap().contains(&key) {
         return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
     }
@@ -326,15 +355,15 @@ async fn strata_mock() -> (String, Received, Arc<Held>) {
         .route("/api/sources/{source_id}/documents", delete(delete_item))
         .route("/api/stores/{id}/documents", get(list_documents))
         .with_state(held.clone());
+    let seen = held.clone();
     let app = Router::new()
         .route(
             "/api/stores/{id}",
-            get(|Path(id): Path<Uuid>| async move {
+            get(move |Path(id): Path<Uuid>| async move {
                 if id == leaf() {
-                    (
-                        StatusCode::OK,
-                        axum::Json(json!({"id": id, "kind": "leaf"})),
-                    )
+                    let split = seen.split.load(std::sync::atomic::Ordering::SeqCst);
+                    let kind = if split { "router" } else { "leaf" };
+                    (StatusCode::OK, axum::Json(json!({"id": id, "kind": kind})))
                 } else {
                     (
                         StatusCode::NOT_FOUND,
@@ -351,6 +380,9 @@ async fn strata_mock() -> (String, Received, Arc<Held>) {
                     // strata's platform-store licence check (strata_rag `check_platform_license`).
                     let refused = body["provenance"]["license"] == "all-rights-reserved";
                     received.lock().unwrap().push(body.clone());
+                    if let Some(refused) = held.refused_router() {
+                        return refused;
+                    }
                     if refused {
                         return (
                             StatusCode::UNPROCESSABLE_ENTITY,
@@ -3708,4 +3740,122 @@ async fn pages_of_an_old_crawl_are_removed_by_name() {
     assert_eq!(e.approve(run, &["/a"]).await.0, StatusCode::ACCEPTED);
     e.run_to_end(run).await;
     assert_eq!(e.held().await, hub(&["/", "/b"]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A store that strata split
+
+impl Env {
+    fn split_store(&self, old_strata: bool) {
+        let held = &self.held;
+        for (flag, on) in [(&held.split, true), (&held.old, old_strata)] {
+            flag.store(on, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_became_a_router_between_two_syncs_goes_on() {
+    let e = env(star(&FOUR), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let before = e.held.items.lock().unwrap().clone();
+    e.split_store(false);
+
+    // A new text, a new page, and a page that went.
+    e.rewrite("/1", "The second text.");
+    e.relink("/", &["/1", "/2", "/3", "/new"]);
+    let (run, view) = e.sync(&body).await;
+    assert_eq!(view["children"]["by_status"]["completed"], 5, "{view}");
+    assert_eq!(e.held().await, hub(&["/", "/1", "/2", "/3", "/new"]));
+    assert_eq!(e.items().await, e.held().await);
+    let item = (SOURCE.to_string(), page("/1"));
+    let (id, text) = e.held.items.lock().unwrap()[&item].clone();
+    assert_eq!(id, before[&item].0);
+    assert_ne!(text, before[&item].1);
+    assert!(e.left_by(run).await.0.is_empty());
+
+    // Events, held removals and their approval.
+    let key = e.event_key(SOURCE).await;
+    e.rewrite("/2", "The third text.");
+    let v = e.handled(&key, &changed("e-1", &["/2"])).await;
+    assert_eq!(state(&v, "/2"), "delivered", "{v}");
+    e.relink("/", &["/1"]);
+    let (run, view) = e.sync(&body).await;
+    assert_eq!(view["meta"]["held"]["to_remove"], 3, "{view}");
+    let (s, v) = e.approve(run, &["/2"]).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(e.run_to_end(run).await["status"], "completed");
+    assert_eq!(e.held().await, hub(&["/", "/1", "/3", "/new"]));
+    assert_eq!(e.items().await, e.held().await);
+
+    // strata may not list all that is below a router: the event is refused, and the key stays.
+    e.held.items.lock().unwrap().clear();
+    let jobs = e.job_count().await;
+    let (s, v) = e.event(&key, &changed("e-2", &["/1"])).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(e.job_count().await, jobs);
+    let path = format!("/api/sources/{SOURCE}/event-keys");
+    let (_, v) = e.call(reqwest::Method::GET, &path).await;
+    assert_eq!(v["keys"].as_array().unwrap().len(), 1, "{v}");
+}
+
+#[tokio::test]
+async fn an_old_strata_that_refuses_a_router_loses_nothing() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    let before = e.held.items.lock().unwrap().clone();
+    e.split_store(true);
+    e.rewrite("/a", "The second text.");
+    e.relink("/", &["/a"]);
+    let parent = e.accepted(&body).await;
+    let view = e.run_to_end(parent).await;
+    // Neither the pages nor the removal of /b count as done.
+    assert_eq!(view["children"]["by_status"]["failed"], 2, "{view}");
+    let errors: Vec<Value> =
+        sqlx::query_scalar("SELECT error FROM ingest_jobs WHERE parent_job_id = $1")
+            .bind(parent)
+            .fetch_all(&e.db.pool)
+            .await
+            .unwrap();
+    for error in errors {
+        assert_eq!(error["code"], "invalid_target", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("is a router"), "{message}");
+    }
+    assert_eq!(view["status"], "failed", "{view}");
+    assert_eq!(view["error"]["code"], "removal_refused", "{view}");
+    assert_eq!(*e.held.items.lock().unwrap(), before);
+    assert_eq!(e.items().await, hub(&["/", "/a", "/b"]));
+
+    // With a newer strata the next sync catches up.
+    e.split_store(false);
+    e.sync(&body).await;
+    assert_eq!(e.held().await, hub(&["/", "/a"]));
+    let item = (SOURCE.to_string(), page("/a"));
+    assert_ne!(e.held.items.lock().unwrap()[&item], before[&item]);
+}
+
+#[tokio::test]
+async fn a_removal_at_a_replaced_store_fails_and_names_its_successor() {
+    let e = env(star(&["/a", "/b"]), 1).await;
+    let body = crawl_body(json!({"url": page("/")}));
+    e.sync(&body).await;
+    e.relink("/", &["/a"]);
+    let new = Uuid::now_v7();
+    *e.held.replaced_by.lock().unwrap() = Some(new);
+    let parent = e.accepted(&body).await;
+    let view = e.run_to_end(parent).await;
+    assert_eq!(view["error"]["code"], "removal_refused", "{view}");
+    let message = view["error"]["message"].as_str().unwrap();
+    assert!(message.contains(&new.to_string()), "{message}");
+    assert_eq!(e.items().await, hub(&["/", "/a", "/b"]));
+
+    *e.held.replaced_by.lock().unwrap() = None;
+    let path = format!("/api/ingest/jobs/{parent}/retry");
+    let (s, v) = e.call(reqwest::Method::POST, &path).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(e.run_to_end(parent).await["status"], "completed");
+    assert_eq!(e.items().await, hub(&["/", "/a"]));
 }

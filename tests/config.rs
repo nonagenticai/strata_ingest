@@ -621,7 +621,7 @@ fn limits_defaults_and_overrides() {
 
 #[test]
 fn error_codes_and_statuses() {
-    let cases: [(IngestError, &str, u16); 15] = [
+    let cases: [(IngestError, &str, u16); 14] = [
         (IngestError::NotFound, "not_found", 404),
         (
             IngestError::InvalidCopyTarget("x".into()),
@@ -639,7 +639,6 @@ fn error_codes_and_statuses() {
             409,
         ),
         (IngestError::UnknownStore, "unknown_store", 404),
-        (IngestError::InvalidTarget, "invalid_target", 422),
         (IngestError::InvalidInput("x".into()), "invalid_input", 422),
         (
             IngestError::UnsupportedType("x".into()),

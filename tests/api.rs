@@ -341,28 +341,19 @@ async fn tenant_isolation() {
 // Upload validation
 
 #[tokio::test]
-async fn unknown_store_is_404_router_store_is_422_and_nothing_written() {
+async fn an_unknown_store_is_404_and_a_leaf_or_a_router_is_accepted() {
     let e = env().await;
     let file = [("a.txt", b"hello world".to_vec())];
     let (s, v) = e.upload(TOKEN_A, form(Uuid::now_v7(), &file)).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_error(&v, "unknown_store");
-    let (s, v) = e.upload(TOKEN_A, form(router_store(), &file)).await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_error(&v, "invalid_target");
-    // URL jobs validate the store the same way.
-    let (s, v) = status_json(
-        e.req(reqwest::Method::POST, "/api/ingest/jobs", TOKEN_A)
-            .json(&json!({"store_id": router_store(), "url": "https://example.com/a"}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_error(&v, "invalid_target");
     assert_eq!(e.job_count().await, 0);
     assert!(e.keys().await.is_empty(), "{:?}", e.keys().await);
+    for store in [leaf(), router_store()] {
+        let (s, v) = e.upload(TOKEN_A, form(store, &file)).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    }
+    assert_eq!(e.job_count().await, 2);
 }
 
 #[tokio::test]

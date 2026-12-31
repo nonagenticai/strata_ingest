@@ -100,6 +100,11 @@ Every route below is tenant-scoped: another tenant's job is `404 not_found`.
     failed (it retries until storage_service is back). A `DELETE` racing the sweeper deletes the job once; the
     side that finds it gone answers `404`.
 
+`store_id` is a leaf or a router. strata may split a full leaf: it is a router then, under the same id, and jobs,
+removals and events for that id go on as before. A strata that takes documents at a leaf only refuses them at a router:
+the job, or the page's job of a crawl or sitemap, fails with `error.code` `invalid_target`, nothing is recorded as
+delivered, and a removal fails the run with `removal_refused`.
+
 `source_id` (optional, every job kind, 1..=200 chars) is kept in the job's `meta.source_id` and sent to strata as each
 document's `source_id`. `source_run` (optional, every job kind, 1..=200 chars, no control characters, only together
 with `source_id`, else `400`) is the caller's sync run: kept in `meta.source_run` and sent to strata as each document's
@@ -312,7 +317,8 @@ The origin of a source says which pages changed or went, and only those are read
    `DELETE …/event-keys/{key_id}` → `204` ends one at once. To rotate: make a second key, switch the origin, delete the
    first. A source has at most 4 (`409 conflict`). `{id}` is the `source_id` of its jobs. The keys end with the source: the
    first event after strata lost the store, or all documents of a source that has pages here, is `401`, and deletes them.
-   Delete them yourself when the same `source_id` may be used again.
+   Delete them yourself when the same `source_id` may be used again. For a store that is a router nothing is deleted and
+   the answer is `409 conflict`: strata lists only those leaves below it that it made itself.
 2. The origin posts an event, without a bearer token:
 ```sh
 BODY='{"event_id":"8412","changed":["https://example.org/docs/a"],"removed":["https://example.org/docs/b"]}'

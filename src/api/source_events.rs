@@ -208,6 +208,21 @@ async fn still_there(ctx: &Ctx, s: Scope<'_>) -> Result<()> {
     {
         Some(true) => return Ok(()),
         Some(false) if !source_items::any(&ctx.pool, s).await? => return Ok(()),
+        // A router's documents may be in leaves that it does not list, so its keys stay.
+        Some(false)
+            if ctx
+                .strata
+                .store_kind(s.tenant, s.store_id)
+                .await?
+                .as_deref()
+                == Some("router") =>
+        {
+            return Err(IngestError::Conflict(format!(
+                "strata lists no document of source {} for router {}: it was removed, or its \
+                 documents are in other stores below",
+                s.source_id, s.store_id
+            )));
+        }
         Some(false) => Some(s.source_id),
         None => None,
     };

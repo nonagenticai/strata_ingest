@@ -629,6 +629,7 @@ async fn listing(ctx: &Ctx, copy: CopyRun) -> Result<usize> {
     let map = mirror(ctx, copy, &tree).await?;
     let mut docs: Vec<(Uuid, StoreDocument)> = Vec::new();
     for (store, info) in &tree {
+        // A router's documents are those of its leaves, which are in the tree themselves.
         if info.kind != "leaf" {
             continue;
         }

@@ -15,8 +15,6 @@ pub enum IngestError {
     NotFound,
     #[error("unknown store")]
     UnknownStore,
-    #[error("target store is not a leaf")]
-    InvalidTarget,
     /// A re-ingest copy's target is unusable (the source itself, not a root, another kind): 422
     /// `invalid_target`.
     #[error("invalid target store: {0}")]
@@ -117,7 +115,7 @@ impl IngestError {
         match self {
             IngestError::NotFound => "not_found",
             IngestError::UnknownStore => "unknown_store",
-            IngestError::InvalidTarget | IngestError::InvalidCopyTarget(_) => "invalid_target",
+            IngestError::InvalidCopyTarget(_) => "invalid_target",
             IngestError::InvalidInput(_) => "invalid_input",
             IngestError::BadRequest(_) => "bad_request",
             IngestError::UnsupportedType(_) => "unsupported_type",
@@ -151,8 +149,7 @@ impl IngestError {
     pub fn status(&self) -> u16 {
         match self {
             IngestError::NotFound | IngestError::UnknownStore => 404,
-            IngestError::InvalidTarget
-            | IngestError::InvalidCopyTarget(_)
+            IngestError::InvalidCopyTarget(_)
             | IngestError::InvalidInput(_)
             | IngestError::UnsupportedType(_)
             | IngestError::UnsupportedSourceKind(_)

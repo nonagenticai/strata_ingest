@@ -17,6 +17,7 @@ All notable changes to this project are documented here. The format follows
 - Sitemaps of a source that come with a strong `ETag` are asked for with `If-None-Match`; a 304 answer uses the copy kept from the last full read, at most 7 days old.
 
 ### Changed
+- A job's `store_id` may be a router, because strata splits a full leaf under the same id. A strata that refuses documents at a router fails the page's job with `invalid_target`; before, the request itself was answered `422 invalid_target`.
 - Upgrading needs every old replica stopped before the first new one starts (strategy `Recreate`): an old one cannot claim steps while a `retract` step waits. From this version on, steps of an unknown kind are left alone.
 - After migration `0013` an image without it no longer starts (`migration 13 was previously applied but is missing`), so going back needs a restored database. An old replica that is still running must be stopped as well: it would claim the steps of source events and fail their jobs. The migration waits at most 5 s for each table lock and is tried again during startup.
 - The parent's `document_ids` hold the documents of all known pages its children did not deliver, after every run.
