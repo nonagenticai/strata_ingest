@@ -1217,14 +1217,19 @@ type Damaged = Arc<(Vec<String>, (usize, usize))>;
 
 /// A docling-serve stand-in answering every convert with `md`; captures each request.
 async fn docling_fake(md: String) -> (String, Captured) {
-    let captured: Captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let reply = json!({
+    docling_answering(json!({
         "document": {"filename": "document.pdf", "md_content": md, "json_content": null},
         "status": "success",
         "errors": [],
         "processing_time": 0.5,
         "timings": {}
-    });
+    }))
+    .await
+}
+
+/// A docling-serve stand-in answering every convert with `reply`; captures each request.
+async fn docling_answering(reply: Value) -> (String, Captured) {
+    let captured: Captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let app =
         Router::new()
             .route(
@@ -2809,4 +2814,202 @@ async fn convert_stops_cleanly_when_the_document_ends_on_a_window_boundary() {
         "the past-EOF window must not mark a successful conversion failed: {out}"
     );
     assert_eq!(out["docling"]["errors"], json!([]), "{out}");
+}
+
+/// How a PDF ended after the real steps up to Bundle (Deliver is a stub: reaching it means the
+/// document would have been sent).
+struct Ended {
+    status: String,
+    error: Value,
+    /// `(kind, key, status)`, in queue order.
+    steps: Vec<(String, String, String)>,
+    max_attempt: i32,
+    bundle: Option<String>,
+}
+
+impl Ended {
+    fn has(&self, kind: &str) -> bool {
+        self.steps.iter().any(|s| s.0 == kind)
+    }
+
+    /// Failed with `code` on the first attempt, and nothing was bundled or delivered.
+    fn assert_refused(&self, case: &str, code: &str) {
+        assert_eq!(self.status, "failed", "{case}: {:?}", self.steps);
+        assert_eq!(self.error["code"], code, "{case}: {}", self.error);
+        assert_eq!(self.error["class"], "invalid_request", "{case}");
+        assert_eq!(self.max_attempt, 1, "{case}: terminal, not retried");
+        assert!(!self.has("deliver"), "{case}: {:?}", self.steps);
+        assert!(self.bundle.is_none(), "{case}: no bundle stored");
+    }
+}
+
+/// Ingests one PDF against the docling at `docling_url`; `ocr_answer` is what the OCR provider
+/// replies to every call (`None` = no provider: OCR runs on docling).
+async fn ingest_pdf(docling_url: &str, mode: &str, ocr_answer: Option<Value>) -> Ended {
+    let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
+    let mut cfg = config(&db, &storage, UNUSED_URL);
+    cfg.docling_url = docling_url.to_string();
+    if let Some(answer) = ocr_answer {
+        let app = Router::new().route(
+            "/v1/ocr",
+            post(move || {
+                let answer = answer.clone();
+                async move { axum::Json(answer) }
+            }),
+        );
+        cfg.providers.ocr = Some(ProviderCfg {
+            base_url: format!("{}/v1", spawn(app).await),
+            timeout_ms: 30_000,
+            ..provider("mistral")
+        });
+    }
+    let ctx = Arc::new(Ctx::with_pool(db.pool.clone(), cfg).unwrap());
+    let job = upload_with(&ctx, "scan.pdf", fixture("sample.pdf"), opts(mode, false)).await;
+    let runner: StepRunner = Arc::new(|ctx: Arc<Ctx>, step: ClaimedStep| {
+        Box::pin(async move {
+            if step.kind == steps::StepKind::Deliver {
+                let output = json!({"stub": true});
+                return Ok((
+                    StepOutput {
+                        output,
+                        ..StepOutput::default()
+                    },
+                    vec![],
+                ));
+            }
+            strata_ingest::pipeline::run_step(&ctx, &step).await
+        })
+    });
+    let (shutdown, h) = start_workers(ctx.clone(), 2, fast(), runner);
+    let (status, error) = wait_for("the PDF's job to finish", || async {
+        let (status, error, _) = job_row(&db.pool, job).await;
+        matches!(status.as_str(), "completed" | "failed").then_some((status, error))
+    })
+    .await;
+    stop(shutdown, h).await;
+    let max_attempt = sqlx::query_scalar("SELECT max(attempt) FROM ingest_steps WHERE job_id = $1")
+        .bind(job)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    Ended {
+        status,
+        error: error.unwrap_or(Value::Null),
+        steps: steps_full(&db.pool, job)
+            .await
+            .into_iter()
+            .map(|s| (s.0, s.1, s.2))
+            .collect(),
+        max_attempt,
+        bundle: artifacts::get(&db.pool, job, "bundle.md").await.unwrap(),
+    }
+}
+
+/// An OCR provider's answer: `(page index, markdown)` per page.
+fn ocr_answer(pages: &[(u32, &str)]) -> Value {
+    json!({
+        "pages": pages.iter().map(|(i, md)| json!({
+            "index": i, "markdown": md, "images": [],
+            "dimensions": {"dpi": 72, "height": 792, "width": 612}
+        })).collect::<Vec<_>>(),
+        "model": "test-model",
+        "usage_info": {"pages_processed": 1, "doc_size_bytes": 100}
+    })
+}
+
+/// A one-page scan has no text layer, so its markdown is blank without a page break in it. That
+/// is a page to OCR, not a PDF without pages.
+#[tokio::test]
+async fn one_page_scan_is_sent_to_ocr() {
+    let (db, storage) = tokio::join!(TestDb::start(), FakeStorage::start());
+    let (docling_url, docling) = docling_windowed(vec![String::new()]).await;
+    let mut cfg = config(&db, &storage, UNUSED_URL);
+    cfg.docling_url = docling_url;
+    cfg.providers.ocr = Some(provider("mistral"));
+    let ctx = Arc::new(Ctx::with_pool(db.pool.clone(), cfg).unwrap());
+    let job = upload_with(&ctx, "scan.pdf", fixture("sample.pdf"), opts("auto", false)).await;
+    run_jobs(&ctx, &db.pool, &[job]).await;
+
+    let (status, error, meta) = job_row(&db.pool, job).await;
+    assert_eq!(status, "completed", "{error:?}");
+    assert_eq!(meta["pages"], 1);
+    assert_one_text_pass(&docling, ".pdf").await;
+    let ocr = ocr_steps(&db.pool, job).await;
+    assert_eq!(ocr.len(), 1, "{ocr:?}");
+    assert_eq!(ocr[0].0, "p0-0");
+    assert_eq!(as_u32s(&ocr[0].1["pages"]), [0]);
+    assert_eq!(ocr[0].1["engine"], "provider");
+    assert_eq!(convert_json(&ctx, job).await, json!({ "pages": [""] }));
+}
+
+#[tokio::test]
+async fn one_page_scan_is_delivered_with_its_ocr_text() {
+    let (docling_url, _) = docling_windowed(vec![String::new()]).await;
+    let answer = ocr_answer(&[(0, "Text that OCR read from the scan.")]);
+    let e = ingest_pdf(&docling_url, "auto", Some(answer)).await;
+    assert_eq!(e.status, "completed", "{}", e.error);
+    assert!(e.has("deliver"), "{:?}", e.steps);
+    let bundle = e.bundle.expect("bundle.md");
+    assert!(
+        bundle.contains("Text that OCR read from the scan."),
+        "{bundle}"
+    );
+}
+
+/// A single page that stays blank is refused, never stored as an empty document: with OCR off,
+/// and when OCR (a provider or docling) finds no text on it.
+#[tokio::test]
+async fn one_blank_page_without_ocr_text_is_refused() {
+    let (docling_url, _) = docling_windowed(vec![String::new()]).await;
+
+    let off = ingest_pdf(&docling_url, "off", Some(ocr_answer(&[(0, "unused")]))).await;
+    assert!(!off.has("ocr_pages"), "{:?}", off.steps);
+    off.assert_refused("OCR off", "empty_bundle");
+
+    let blank = ingest_pdf(&docling_url, "auto", Some(ocr_answer(&[(0, " \n")]))).await;
+    assert!(blank.has("ocr_pages"), "{:?}", blank.steps);
+    blank.assert_refused("provider reads no text", "empty_bundle");
+
+    let missing = ingest_pdf(&docling_url, "auto", Some(ocr_answer(&[]))).await;
+    missing.assert_refused("provider returns no page", "ocr_missing_page");
+
+    let cpu = ingest_pdf(&docling_url, "auto", None).await;
+    assert!(cpu.has("ocr_pages"), "{:?}", cpu.steps);
+    cpu.assert_refused("docling OCR reads no text", "empty_bundle");
+}
+
+/// Zero pages is still an empty conversion, in both shapes docling answers it with, and no OCR is
+/// planned for it.
+#[tokio::test]
+async fn a_pdf_without_pages_is_an_empty_conversion() {
+    let (null_document, _) = docling_windowed(vec![]).await;
+    let (past_the_end, _) = docling_windowed_141(vec![]).await;
+    for (case, url) in [
+        ("null document", null_document),
+        ("past the end", past_the_end),
+    ] {
+        let e = ingest_pdf(&url, "auto", Some(ocr_answer(&[(0, "unused")]))).await;
+        e.assert_refused(case, "empty_conversion");
+        assert!(!e.has("ocr_pages"), "{case}: {:?}", e.steps);
+    }
+}
+
+/// An encrypted or corrupt PDF, which docling answers with `failure`, ends at Convert after one
+/// call.
+#[tokio::test]
+async fn an_unreadable_pdf_fails_once_at_convert() {
+    for message in ["Incorrect password error.", "Data format error."] {
+        let (url, docling) = docling_answering(json!({
+            "document": {"filename": "document.pdf", "md_content": null, "json_content": null},
+            "status": "failure",
+            "errors": [{"component_type": "document_backend", "module_name": "pdf",
+                        "error_message": message}],
+            "processing_time": 0.1, "timings": {}
+        }))
+        .await;
+        let e = ingest_pdf(&url, "auto", Some(ocr_answer(&[(0, "unused")]))).await;
+        e.assert_refused(message, "convert_failed");
+        assert!(!e.has("ocr_pages"), "{message}: {:?}", e.steps);
+        assert_eq!(docling.lock().await.len(), 1, "{message}: one docling call");
+    }
 }

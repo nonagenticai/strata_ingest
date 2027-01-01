@@ -18,6 +18,7 @@ All notable changes to this project are documented here. The format follows
 - The parent's `document_ids` hold the documents of all known pages its children did not deliver, after every run.
 
 ### Fixed
+- A PDF with exactly one page and no text layer (a one-page scan) is sent to OCR instead of being refused with `empty_conversion`. A single page that stays blank now fails with `empty_bundle`, as longer blank PDFs already did.
 - Two overlapping runs of a source no longer remove a page the other one delivered or found.
 - A page that could not be opened, or a nested sitemap that was refused, no longer counts as a complete walk, after which the pages behind it were taken for gone.
 - A login, maintenance or error page served with status 200 no longer replaces the page's document.
