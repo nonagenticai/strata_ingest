@@ -359,7 +359,7 @@ mod tests {
     use axum::Router;
     use axum::extract::{Query, State};
     use axum::http::{HeaderMap, StatusCode};
-    use axum::response::{IntoResponse, Response};
+    use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use serde_json::{Value, json};
 
@@ -428,7 +428,6 @@ mod tests {
     async fn mock() -> Mock {
         let state = Arc::new(MockState::default());
         state.token_expires_in.store(300, Ordering::SeqCst);
-        let s = state.clone();
         let app = Router::new()
             .route(
                 "/token",
@@ -541,8 +540,14 @@ mod tests {
         assert_eq!(m.state.active_calls(), 1);
         assert_eq!(m.state.token_calls(), 1);
         // The token endpoint got a client-credentials form with this service's identity.
-        let forms = m.state.token_forms.lock().unwrap();
-        let form = forms.first().unwrap();
+        let form = m
+            .state
+            .token_forms
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .unwrap();
         assert!(form.contains("grant_type=client_credentials"), "{form}");
         assert!(form.contains("client_id=strata-ingest"), "{form}");
         assert!(form.contains("client_secret=sa-secret"), "{form}");
