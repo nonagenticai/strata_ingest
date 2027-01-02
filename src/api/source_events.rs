@@ -432,7 +432,7 @@ pub async fn receive(
         _ => bad(e.body_text()),
     })?;
     let (key_id, key) = signed_by(ctx, &id, &headers, &body).await?;
-    authorize_tenant(&s.0, key.tenant).await?;
+    authorize_tenant(&s, key.tenant).await?;
     let scope = Scope {
         tenant: key.tenant,
         store_id: key.store_id,
