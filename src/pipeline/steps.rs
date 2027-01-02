@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -37,7 +37,7 @@ use super::{
 use crate::db::artifacts;
 use crate::db::assets::{self, AssetKind, NewAsset};
 use crate::db::jobs::{self, Job};
-use crate::db::source_items::{self, Item, Pending, Scope};
+use crate::db::source_items::{self, Delivery, Item, Newer, Pending, Run, Scope};
 use crate::db::steps::{self, ClaimedStep, StepKind, StepOutput};
 use crate::error::{IngestError, StepError};
 use crate::infra::docling::{DoclingOpts, PAGE_BREAK, PageStat};
@@ -78,7 +78,7 @@ enum Source {
         /// A crawl child whose page the parent's Discover step already scraped and stored at
         /// the original key (`pipeline::discover`): Acquire records it instead of scraping.
         #[serde(default)]
-        prefetched: Option<Prefetched>,
+        prefetched: Option<Box<Prefetched>>,
         /// A sitemap child: the page's `<lastmod>`.
         #[serde(default)]
         lastmod: Option<String>,
@@ -95,6 +95,9 @@ enum Source {
         /// (`discover::ask_directly`), and never delivered.
         #[serde(default)]
         asked: bool,
+        /// Its origin announced the page (`pipeline::events`).
+        #[serde(default)]
+        event: bool,
     },
     /// A crawl / sitemap parent: its steps are Discover and Retract (`pipeline::discover`).
     Crawl {
@@ -129,6 +132,9 @@ struct Prefetched {
     /// `source_items::fingerprint` of the page.
     #[serde(default)]
     fingerprint: Option<String>,
+    /// When the crawl asked for the page. Unknown for one stored by an earlier version.
+    #[serde(default = "Utc::now")]
+    fetched_at: DateTime<Utc>,
 }
 
 /// What a crawl child's Acquire found of its prefetched original.
@@ -155,6 +161,7 @@ pub async fn run_step(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         StepKind::Bundle => bundle(ctx, step).await,
         StepKind::Deliver => deliver(ctx, step).await,
         StepKind::Retract => super::retract::retract(ctx, step).await,
+        StepKind::RemoveApproved => super::retract::remove_approved(ctx, step).await,
     }
 }
 
@@ -226,17 +233,19 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
             marker,
             parent_job_id,
             asked,
+            event,
         } => {
             let scope = Scope::of(&job);
-            let pending = |final_url: &str, fingerprint: String| {
+            let pending = |final_url: &str, fingerprint: String, fetched_at| {
                 Some(Pending {
                     item_key: source_items::item_key(final_url)?,
                     url: url.clone(),
                     fingerprint,
                     lastmod: lastmod.clone(),
                     job_id: job.id,
-                    fetched_at: Utc::now(),
+                    fetched_at,
                     signed_in: Some(auth.is_some()),
+                    by_event: event,
                 })
             };
             if let (Some(scope), Some(lastmod), None) = (scope, &lastmod, &prefetched)
@@ -253,6 +262,7 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                     job_id: job.id,
                     fetched_at: item.fetched_at,
                     signed_in: item.signed_in,
+                    by_event: event,
                 };
                 if let Some(out) = redeliver(ctx, step, &job, &item, same, "lastmod").await? {
                     return Ok(out);
@@ -266,8 +276,8 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 Reuse::Stored(output) => {
                     let page = prefetched
                         .as_ref()
-                        .and_then(|p| pending(&p.final_url, p.fingerprint.clone()?));
-                    if let Some(out) = compare(ctx, step, &job, page).await? {
+                        .and_then(|p| pending(&p.final_url, p.fingerprint.clone()?, p.fetched_at));
+                    if let Some(out) = compare(ctx, step, &job, page, event).await? {
                         return Ok(out);
                     }
                     return Ok((
@@ -285,10 +295,14 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 link_query: None,
                 header,
             };
+            let asked_at = Utc::now();
             let page = match (ctx.webscraper.scrape_with(&url, &opts).await, parent_job_id) {
                 // The parent's Retract step reads this output and removes the page.
                 (Err(e), Some(_)) if e.code == PAGE_GONE => {
-                    return Ok((done(json!({ "gone": true, "url": url })), vec![]));
+                    return Ok((
+                        done(json!({ "gone": true, "url": url, "at": asked_at })),
+                        vec![],
+                    ));
                 }
                 // Whatever else the site answers, the page is not known to be gone.
                 (Err(e), _)
@@ -317,7 +331,8 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
                 return Err(too_large(size, max));
             }
             let print = source_items::fingerprint(page.title.as_deref(), &markdown);
-            if let Some(out) = compare(ctx, step, &job, pending(&page.final_url, print)).await? {
+            let read = pending(&page.final_url, print, asked_at);
+            if let Some(out) = compare(ctx, step, &job, read, event).await? {
                 return Ok(out);
             }
             let mime = Detected::Markdown.mime();
@@ -368,18 +383,26 @@ async fn acquire(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
 /// Notes `page` as the page this job delivers (`meta.item`). When it is the page last delivered,
 /// with the same options, returns Acquire's result for it ([`redeliver`]). `None`: the page goes
 /// through the pipeline. A job without a source, or a page without a key, is never compared.
+/// `event`: the page keeps the address and `<lastmod>` a walk found it with, by which the next one
+/// knows it.
 async fn compare(
     ctx: &Ctx,
     step: &ClaimedStep,
     job: &Job,
     page: Option<Pending>,
+    event: bool,
 ) -> Result<Option<(StepOutput, Vec<(StepKind, String, Value)>)>, StepError> {
-    let (Some(scope), Some(page)) = (Scope::of(job), page) else {
+    let (Some(scope), Some(mut page)) = (Scope::of(job), page) else {
         return Ok(None);
     };
-    if let Some(item) = source_items::by_key(&ctx.pool, scope, &page.item_key)
+    let item = source_items::by_key(&ctx.pool, scope, &page.item_key)
         .await
-        .map_err(internal)?
+        .map_err(internal)?;
+    if let Some(item) = item.as_ref().filter(|_| event) {
+        page.url.clone_from(&item.url);
+        page.lastmod.clone_from(&item.lastmod);
+    }
+    if let Some(item) = item
         && item.fingerprint == page.fingerprint
         && let Some(out) = redeliver(ctx, step, job, &item, page.clone(), "content").await?
     {
@@ -2588,12 +2611,15 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     let knowledge = knowledge.or_else(|| job.meta.get(crate::reingest::KNOWLEDGE_META).cloned());
     // The caller's topic_keys / supersedes / provenance (job `meta`); a copy's own win.
     let knowledge = crate::doc_fields::with_job_fields(&job.meta, knowledge);
-    // A copy keeps its source document's run (`knowledge.source_run`), else the job's.
-    let source_run = knowledge
-        .as_ref()
-        .and_then(|k| k.get("source_run"))
-        .and_then(Value::as_str)
-        .or_else(|| job.meta.get("source_run").and_then(Value::as_str));
+    // A page of an event joins the source's current run, and never the one its options come from: a
+    // caller that deletes the documents of all other runs must not delete it.
+    let scope = Scope::of(&job);
+    let event = scope.filter(|_| job.source["event"] == true);
+    let mut run = match event {
+        Some(scope) => jobs::latest_run(&ctx.pool, scope).await,
+        None => jobs::run_of(&ctx.pool, &job).await,
+    }
+    .map_err(internal)?;
     // The page of a url job (`compare`), else a record's own key, else a copied document's.
     let page: Option<Pending> = job
         .meta
@@ -2604,14 +2630,56 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         .map(|p| p.item_key.as_str())
         .or(item_key.as_deref())
         .or_else(|| knowledge.as_ref()?.get("item_key")?.as_str());
+    let sync = scope.zip(page.as_ref());
+    // Held until the page is delivered and recorded, or the step ends in an error.
+    let _last_word = match sync {
+        Some((scope, page)) => Some(
+            source_items::lock_page(&ctx.pool, scope, &page.item_key)
+                .await
+                .map_err(internal)?,
+        ),
+        None => None,
+    };
+    if let (Some((scope, page)), None, Some(own)) = (sync, event, &run)
+        && let Some(later) = source_items::later_run(&ctx.pool, scope, &page.item_key, own)
+            .await
+            .map_err(internal)?
+    {
+        run = Some(later);
+    }
+    // A copy keeps its source document's run (`knowledge.source_run`), else the job's.
+    let copied_run = knowledge
+        .as_ref()
+        .and_then(|k| k.get("source_run"))
+        .and_then(Value::as_str);
     let origin = Origin {
         source_id: job.meta.get("source_id").and_then(Value::as_str),
-        source_run,
+        source_run: copied_run.or(run.as_ref().map(|r| r.name.as_str())),
         item_key,
         metadata: metadata.as_ref(),
         knowledge: knowledge.as_ref(),
     };
-    let sync = Scope::of(&job).zip(page.as_ref());
+    if let Some((scope, page)) = sync
+        && let Some(newer) = source_items::superseded(&ctx.pool, scope, page)
+            .await
+            .map_err(internal)?
+    {
+        let document = match newer {
+            Newer::Delivered(id) => {
+                rejoin(ctx, &job, (scope, page), id, run.as_ref(), &source, &origin).await?
+            }
+            Newer::Removed => None,
+        };
+        if let Some(id) = document {
+            steps::append_document_id(&ctx.pool, step, id)
+                .await
+                .map_err(internal)?;
+        }
+        if document.is_some() || newer == Newer::Removed {
+            let out = json!({ "superseded": true, "document_id": document, "source": source });
+            return Ok((done(out), vec![]));
+        }
+    }
     let known = match sync {
         Some((scope, page)) => source_items::touch(&ctx.pool, scope, &page.item_key)
             .await
@@ -2639,15 +2707,18 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
     if let Some((scope, page)) = sync {
         let (title, options) = (title.as_deref(), &job.options);
         let id = d.document_id;
-        let stored = source_items::record(&ctx.pool, scope, page, title, options, id, known)
+        let delivery = Delivery {
+            title,
+            options,
+            document: id,
+            known,
+            run: run.as_ref().filter(|_| copied_run.is_none()),
+        };
+        let stored = source_items::record(&ctx.pool, scope, page, delivery)
             .await
             .map_err(internal)?;
         if !stored {
-            return Err(err(
-                ErrorClass::Retryable,
-                "page_removed",
-                format!("{} was removed during its delivery", page.item_key),
-            ));
+            return Err(removed_meanwhile(page));
         }
     }
     Ok((
@@ -2660,6 +2731,70 @@ async fn deliver(ctx: &Ctx, step: &ClaimedStep) -> StepResult {
         })),
         vec![],
     ))
+}
+
+fn removed_meanwhile(page: &Pending) -> StepError {
+    err(
+        ErrorClass::Retryable,
+        "page_removed",
+        format!("{} was removed during its delivery", page.item_key),
+    )
+}
+
+/// Another run delivered a later state of `page` as `document`. The page is of `run` all the same,
+/// whose caller may delete every document that does not carry it: the later text is delivered again
+/// with this run. Returns its document. `None` when that text is lost (its jobs were deleted): then
+/// this run's own state is to be delivered.
+async fn rejoin(
+    ctx: &Ctx,
+    job: &Job,
+    (scope, page): (Scope<'_>, &Pending),
+    document: uuid::Uuid,
+    run: Option<&Run>,
+    source: &str,
+    origin: &Origin<'_>,
+) -> Result<Option<uuid::Uuid>, StepError> {
+    let key = &page.item_key;
+    let item = source_items::by_key(&ctx.pool, scope, key)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| removed_meanwhile(page))?;
+    let Some(run) = run.filter(|r| item.source_run.as_ref() != Some(&r.name)) else {
+        return Ok(Some(document));
+    };
+    let holder = source_items::holder(&ctx.pool, scope, &item, document, BUNDLE_ARTIFACT)
+        .await
+        .map_err(internal)?;
+    let text = match holder {
+        Some(job) => artifacts::get(&ctx.pool, job, BUNDLE_ARTIFACT)
+            .await
+            .map_err(internal)?,
+        None => None,
+    };
+    let Some(text) = text else {
+        source_items::give_way(&ctx.pool, scope, page)
+            .await
+            .map_err(internal)?;
+        return Ok(None);
+    };
+    if !source_items::touch(&ctx.pool, scope, key)
+        .await
+        .map_err(internal)?
+    {
+        return Err(removed_meanwhile(page));
+    }
+    let title = item.title.as_deref();
+    let d = ctx
+        .strata
+        .deliver(job.tenant, job.store_id, &text, source, title, origin)
+        .await?;
+    if !source_items::join_run(&ctx.pool, scope, key, d.document_id, run)
+        .await
+        .map_err(internal)?
+    {
+        return Err(removed_meanwhile(page));
+    }
+    Ok(Some(d.document_id))
 }
 
 /// strata's `source`: the upload's filename (`upload:{job id}` without one) or the URL job's final

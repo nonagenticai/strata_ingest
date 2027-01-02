@@ -676,6 +676,26 @@ impl Providers {
         self.cipher()?.open_source(tenant, job, sealed)
     }
 
+    /// Seals the secret of a source's event key; 503 `provider_key_unconfigured` without a key.
+    pub fn seal_event_key(
+        &self,
+        tenant: Uuid,
+        key: Uuid,
+        secret: &Secret,
+    ) -> Result<super::crypto::Sealed> {
+        self.cipher()?.seal_event_key(tenant, key, secret)
+    }
+
+    /// The secret sealed by [`Self::seal_event_key`].
+    pub fn open_event_key(
+        &self,
+        tenant: Uuid,
+        key: Uuid,
+        sealed: &super::crypto::Sealed,
+    ) -> Result<Secret> {
+        self.cipher()?.open_event_key(tenant, key, sealed)
+    }
+
     fn default_of<T: Kind>(&self) -> Option<Arc<Resolved<T>>> {
         self.defaults[T::CAP.slot()].as_ref().and_then(T::of)
     }

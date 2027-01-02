@@ -9,7 +9,8 @@ granite-docling VLM host, or the per-page router when configured — captions ar
 `unsupported_no_provider`); a step that needs a provider its tenant no longer has fails `provider_not_configured`.
 
 ## API (port 9135)
-Every route except `GET /health` needs `Authorization: Bearer <token>`; the token decides the tenant.
+Every route except `GET /health` needs `Authorization: Bearer <token>`; the token decides the tenant. The events of a
+source are signed with a key instead (below).
 With `STRATA_INGEST_LICENSE_INTROSPECT_URL` set, a bearer matching no static token is checked as a licence token
 (licences service `POST /license/introspect`): it must be active for an app in `STRATA_INGEST_LICENSE_APP_KEYS`, and the
 licence's tenant is the caller's tenant. A disagreeing `X-Tenant-Id` is 403 `tenant_mismatch`; an invalid licence 401; an active licence of another app 403 `licence_app_not_allowed`;
@@ -39,6 +40,7 @@ curl -H "$H" -X POST localhost:9135/api/ingest/jobs/$JOB/retry                  
 curl -H "$H" localhost:9135/api/tenant/providers                                  # the tenant's providers (below)
 curl -H "$H" -X PUT localhost:9135/api/tenant/providers -H 'Content-Type: application/json' -d @providers.json
 curl -H "$H" -X POST localhost:9135/api/tenant/providers/test -H 'Content-Type: application/json' -d @draft.json  # probe, stores nothing
+curl -H "$H" -H 'Content-Type: application/json' -d '{"store_id":"'$STORE'"}' localhost:9135/api/sources/src-3/event-keys  # a key for the source's origin (below)
 curl localhost:9135/health   # always 200: {"status":"ok"|"degraded","db","storage","docling","strata",...}
 ```
 A multipart upload while 8 others are in progress gets `503 {"error":{"code":"busy"}}` with `Retry-After: 30`.
@@ -98,11 +100,28 @@ Every route below is tenant-scoped: another tenant's job is `404 not_found`.
     failed (it retries until storage_service is back). A `DELETE` racing the sweeper deletes the job once; the
     side that finds it gone answers `404`.
 
+`store_id` is a leaf or a router. strata may split a full leaf: it is a router then, under the same id, and jobs,
+removals and events for that id go on as before. A strata that takes documents at a leaf only shows no `managed` in
+`GET /api/stores/{id}`: a request for a router is then refused with `422 invalid_target`, before any work is paid for.
+When the store became a router only after the job was accepted, the job, or the page's job of a crawl or sitemap, fails
+with that `error.code`, nothing is recorded as delivered, and a removal fails the run with `removal_refused`.
+Use the new id after a rebuild replaced the store's tree: strata still takes documents at the old one, but answers
+removals there with a `409` that names the new store. The run then fails with `removal_refused` and that text, and the
+pages stay known.
+
 `source_id` (optional, every job kind, 1..=200 chars) is kept in the job's `meta.source_id` and sent to strata as each
 document's `source_id`. `source_run` (optional, every job kind, 1..=200 chars, no control characters, only together
 with `source_id`, else `400`) is the caller's sync run: kept in `meta.source_run` and sent to strata as each document's
 `source_run`, so `DELETE /api/sources/{source_id}/documents?except_run=<run>` on strata_rag keeps this run's documents
-and removes the source's older ones. A job without one sends none. A completed job's `document_ids` lists every document it produced, dedup hits (`existing`) included.
+and removes the source's older ones. A job without one sends none. When runs overlap, a page is of the run that started
+last (one that failed or was cancelled aside), and its text is the one read last: a run that finds a later text already
+delivered delivers that text again, with its own run, or its own text when the jobs that hold the later one were
+deleted. **Do not use `except_run` for runs that overlap**: a document has one run, so of two overlapping runs one does not
+have all its pages, and when the later one fails or is cancelled after an earlier one delivered, `except_run=<the earlier>`
+deletes pages that are still there. ingest cannot prevent that: it does not see when a caller deletes. Use `except_run`
+only when no other run of the source was open at any time between this run's start and the deletion. Otherwise leave
+the removal to the crawl or sitemap itself (`retract`, below), which checks each page, and approve what it left by name
+(`/api/ingest/jobs/{id}/removals`). A completed job's `document_ids` lists every document it produced, dedup hits (`existing`) included.
 
 ### Platform-knowledge document fields (`topic_keys`, `supersedes`, `provenance`)
 Every job kind takes three optional per-document fields and forwards them to strata_rag's JSON ingest
@@ -225,7 +244,10 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   sitemap documents, ≤ 49 nested sitemaps queued in all — further index entries are counted in `sitemaps_skipped`,
   a broken nested sitemap skipped); filters, the url-job guard, dedup, `max_urls`. Parsing streams: a document stops
   being read at 50 000 `<loc>`s or as soon as `max_urls` URLs are accepted, and only accepted URLs are kept
-  (`locs_read`, `sitemaps_truncated` in the step output). Children scrape their pages themselves.
+  (`locs_read`, `sitemaps_truncated` in the step output). For a job with a `source_id` and no credential, a sitemap up
+  to 5 MiB that came with a strong `ETag` is kept and asked for with `If-None-Match` next time (`sitemaps_unchanged`
+  counts the 304 answers), and read in full again after 7 days. A weak `ETag` or a `Last-Modified` is not used: a server
+  that gets it wrong would hide new pages without a trace. Children scrape their pages themselves.
 - **Syncing again** (jobs with a `source_id`): a page's identity is its final URL (`item_key` at strata), so a changed
   page replaces its document in place, under the same id. An unchanged page (same title, content and job options as
   last delivered, table `source_items`) goes straight to `deliver` with its earlier bundle: nothing is converted,
@@ -262,11 +284,29 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   or only another one, claims.
 - **Held runs.** A run that would remove more than `MAX_REMOVAL_PERCENT` of the pages its walk covers, and more than 2, removes
   nothing. It completes with `meta.held` `{"known", "to_remove"}`. To go through with it, send the job again with
-  `"accept_removals": true` next to `source`.
+  `"accept_removals": true` next to `source`: that run then removes whatever it does not find.
+- **Approving removals by name.** To remove only pages somebody has looked at, or to let ingest forget pages that were
+  removed from strata by hand, use the last completed run itself:
+  - `GET /api/ingest/jobs/{id}/removals` → `{"job_id", "newer_run", "total", "pages": [{"item_key", "url", "title",
+    "document_id", "reason"}], "next"}`: the pages this crawl or sitemap left without having found them, by `item_key`,
+    at most 1000 at a time (`?after=<next>` for the following ones). `reason` is `held`, `unclaimed` (no crawl or sitemap
+    claims the page) or `other_walk` (only another one does). Pages delivered since the run started are not listed.
+  - `POST /api/ingest/jobs/{id}/removals` `{"item_keys": ["https://…"]}` (1..=1000) → `202` `{"job_id", "status":
+    "running", "to_remove"}`. The job runs once more: a `remove_approved` step checks each page again, deletes its document
+    from strata (one that is already gone is fine) and forgets the page. Follow it with `GET /api/ingest/jobs/{id}`: the
+    step's output is `{"approved", "removed"}`; one page that came back meanwhile stays. When strata cannot remove a page
+    the job is `failed`, and `POST …/{id}/retry` resumes it.
+  - Nothing is removed on `409`: `newer_run` (another crawl or sitemap of the source is newer, or has not ended; an ended
+    one with the same `source_run` belongs to the same run), `not_held` (a page is not, or no longer, in the list),
+    `conflict` (the job is not `completed`). `422 invalid_input`: not a crawl or sitemap with a `source_id`.
+  - A page that is still there comes back with the next run that finds it. The job's `document_ids` and `meta.held` keep
+    telling what the run itself did.
 - The parent's `document_ids` hold the documents of all known pages that its children did not deliver
   (`kept_documents` in the retract output), so a caller that deletes what the run did not name deletes none of them.
 - **Upgrading from 0.1.** Stop every old replica before the first new one starts (strategy `Recreate`, or scale to 0): an
-  old one fails on each claim while a `retract` step waits. Going back is not possible once the migration has run.
+  old one fails on each claim while a `retract` or `remove_approved` step waits. An image that leaves steps of a kind it
+  does not know alone (any with migration `0012`) can be replaced by a rolling update. Going back is not possible once
+  the migration has run.
   Pages of a source that ever used a credential, and pages whose job was deleted, count as signed-in until they are
   delivered again: if such a page disappears before that, it is kept until somebody removes it.
 - Discovery that finds no page (an empty sitemap, filters that keep nothing, a refused start page) fails the parent
@@ -276,6 +316,59 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
   failed, rejected, cancelled, deleting}}` and `child_job_ids` (oldest first, at most 1000). Cancelling a parent
   (`POST …/{id}/cancel`) stops discovery and cancels its queued and running children in the same transaction; children
   that already ended keep their status. Deleting a parent deletes its children (all must have ended).
+
+### Source events (`/api/sources/{id}/events`)
+**Off by default** (`STRATA_INGEST_SOURCE_EVENTS=true` switches it on). Off, these routes do not exist (`404`, and `401`
+without a bearer token, as for any unknown path) and accepted events wait. The reason: every other route checks the
+caller's licence through its bearer token, and an event has none, so a tenant whose licence ended could go on sending
+them. Switch it on only when every replica runs a version that has it: an older one fails the jobs of events.
+Before it is switched on this service needs a way to ask the licences service about a tenant by id (an identity of
+its own there, and the address of that lookup), and a rule for tenants with a static token, which have no licence.
+
+The origin of a source says which pages changed or went, and only those are read, at once and before any crawl backlog.
+1. The tenant makes a signing key: `POST /api/sources/{id}/event-keys` `{"store_id"}` → `201` `{"key_id", "store_id",
+   "secret"}`. The secret is shown this once and stored sealed (without the provider key setting:
+   `503 provider_key_unconfigured`). `GET` lists the keys without secrets (`created_at`, `last_used_at`);
+   `DELETE …/event-keys/{key_id}` → `204` ends one at once. To rotate: make a second key, switch the origin, delete the
+   first. A source has at most 4 (`409 conflict`). `{id}` is the `source_id` of its jobs. The keys end with the source: the
+   first event after strata lost the store, or all documents of a source that has pages here, is `401`, and deletes them.
+   Delete them yourself when the same `source_id` may be used again. For a router of a strata that takes documents at a
+   leaf only, nothing is deleted and the answer is `409 conflict`: that strata lists nothing there.
+2. The origin posts an event, without a bearer token:
+```sh
+BODY='{"event_id":"8412","changed":["https://example.org/docs/a"],"removed":["https://example.org/docs/b"]}'
+T=$(date +%s); SIG=$(printf '%s.%s' "$T" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -r | cut -d' ' -f1)
+curl -H "X-Strata-Key: $KEY_ID" -H "X-Strata-Timestamp: $T" -H "X-Strata-Signature: v1=$SIG" -d "$BODY" localhost:9135/api/sources/src-3/events
+```
+- The signature is the HMAC-SHA256 of `{timestamp}.{body}` with the secret, as hex. A missing or wrong one, or a key of
+  another source, is `401 unauthorized`; a right one more than 300 s off this clock `401 event_expired`.
+- An event names 1..=50 pages (`400` otherwise) in at most 256 KiB (`413`). `202` when it is new, `200` when the same
+  event was accepted in the last 7 days: nothing is started then, and the answer says how far it is. Sending it again is
+  how the origin follows it. An `event_id` used for other pages is `409 conflict`. To have a page read again, send a new
+  event. With 50 events of the source still open, or more than 1000 pages asked for by its events within an hour: `503
+  busy` with `Retry-After`; the event is not recorded.
+- The jobs of an event are deleted with their blobs after 7 days, but for a page's job that still holds the page's current
+  version (a re-ingest copy needs its original).
+- The answer: `{"event_id", "job_id", "status", "items": [{"url", "status", "error"?}], "refused": [{"url", "reason"}],
+  "held"?, "error"?}`. A page is `queued`, `running`, `delivered`, `gone`, `kept` (it answered 404 / 410, but the source
+  still has it: held, or not proven) or `failed` / `rejected` / `cancelled` with its error. The job is listed like any
+  other, with kind `events`.
+- A page must belong to the source: one it has, or one inside `allowed_domains` of a crawl, or on the host and inside
+  `include` / `exclude` of a sitemap that ran under this `source_id`. Others are in `refused`; when none is left:
+  `422 out_of_scope`. Every page's host must resolve to public addresses, as in a crawl.
+- An event says where to look, not what is true. Pages named under `changed` and `removed` are both read; an unchanged
+  one is not converted or embedded again, and only a 404 / 410 at the page's own address removes it, by the rules above
+  (one read with a credential goes only when named under `removed`).
+- A run that read a page before the event did, and delivers it after, does not change its text (`superseded` in its deliver
+  output): the later read counts, whatever the order of events and runs. That a page was gone is remembered for 7 days (at
+  most 10 000 pages per source), also for a page the source did not have yet or whose removal is held.
+- Its documents join the newest run (`source_run`) of the source that did not fail and was not cancelled.
+- Removals of all events of the last 24 hours count together against `MAX_REMOVAL_PERCENT` of the source's pages, without
+  those that only events added: these count, here and in a sync, once a crawl or sitemap has found them. Past
+  it (and past 2 pages) an event removes nothing and answers `held`; a crawl or sitemap with `accept_removals` settles it.
+- Pages behind a login: a run's credential is not kept, so the event must bring one, as in a url request (`auth` and
+  `credentials`, for pages of one origin). An event that lacks it is refused as a whole with `409 credential_required`,
+  which names the pages, and is not recorded: send it again with the credential, or without those pages.
 
 ### Tenant providers (`/api/tenant/providers`, spec §4.1 — same contract as strata_rag's)
 Each tenant registers its own commercial providers (care-bus provisions them). `PUT` replaces the whole set:
@@ -411,7 +504,8 @@ print redacted config, non-zero on error), `migrate` (needs only `STRATA_INGEST_
 | `STRATA_URL` | `http://127.0.0.1:8090` | |
 | `LICENSE_INTROSPECT_URL` | none = static tokens only | licences service `POST /license/introspect` URL; a bearer matching no `API_TOKENS` entry is introspected as a licence token |
 | `LICENSE_APP_KEYS` | `strata-ingest` | comma-separated app keys whose active licences grant access |
-| `WORKERS` | `4` | |
+| `WORKERS` | `4` | the database pool holds twice as many connections and 8 more, per replica |
+| `SOURCE_EVENTS` | `false` | the routes of source events and the work on them (see "Source events" for what it needs first) |
 | `MAX_UPLOAD_BYTES`, `MAX_PDF_PAGES`, `MAX_AUDIO_SECONDS`, `OCR_MIN_CHARS_PER_PAGE`, `FIGURE_MIN_BYTES`, `MAX_FIGURES_PER_JOB`, `AUDIO_SEGMENT_S`, `MAX_ATTEMPTS`, `MAX_OCR_INPUT_BYTES`, `DOCLING_OCR_ENGINE`, `MAX_REMOVAL_PERCENT` | 100 MiB, 500, 14400, 100, 8192, 200, 600, 10, 50 MiB, `easyocr`, 25 | `src/limits.rs` |
 
 Unprefixed (shared with the other billing emitters):

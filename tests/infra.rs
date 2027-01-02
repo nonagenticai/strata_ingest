@@ -1381,6 +1381,25 @@ fn strata_err(code: &str) -> Value {
     json!({"error": {"code": code, "message": format!("{code} happened")}})
 }
 
+/// A 409 `conflict` that says a retry cannot help ends the step; without the field it is retried.
+#[tokio::test]
+async fn strata_says_whether_a_conflict_is_worth_a_retry() {
+    for (retryable, class) in [
+        (json!(true), ErrorClass::Retryable),
+        (json!(false), ErrorClass::InvalidRequest),
+    ] {
+        let mut body = strata_err("conflict");
+        body["error"]["retryable"] = retryable;
+        let (url, _) = strata_fake((StatusCode::CONFLICT, body)).await;
+        let (tenant, store) = (Uuid::from_u128(0xA), Uuid::from_u128(1));
+        let e = strata(&url)
+            .deliver(tenant, store, "t", "s", None, &Origin::default())
+            .await
+            .unwrap_err();
+        assert_eq!((e.class, e.code.as_str()), (class, "delivery_conflict"));
+    }
+}
+
 #[tokio::test]
 async fn strata_leaf_full_is_terminal() {
     let cases = [
@@ -1474,25 +1493,23 @@ async fn strata_router_target_detected() {
     let (url, _) = strata_fake((StatusCode::CREATED, json!({}))).await;
     let c = strata(&url);
     assert_eq!(
-        c.store_kind(Uuid::from_u128(0xA), Uuid::from_u128(1))
+        c.store(Uuid::from_u128(0xA), Uuid::from_u128(1))
             .await
             .unwrap()
+            .map(|s| s.kind)
             .as_deref(),
         Some("leaf")
     );
     assert_eq!(
-        c.store_kind(Uuid::from_u128(0xA), Uuid::from_u128(2))
+        c.store(Uuid::from_u128(0xA), Uuid::from_u128(2))
             .await
             .unwrap()
+            .map(|s| s.kind)
             .as_deref(),
         Some("router")
     );
-    assert_eq!(
-        c.store_kind(Uuid::from_u128(0xA), Uuid::from_u128(3))
-            .await
-            .unwrap(),
-        None
-    );
+    let unknown = c.store(Uuid::from_u128(0xA), Uuid::from_u128(3)).await;
+    assert!(unknown.unwrap().is_none());
 
     // A delivery to a router is answered 422 invalid_target: terminal.
     let (url, _) = strata_fake((
@@ -1518,13 +1535,13 @@ async fn strata_router_target_detected() {
 }
 
 #[tokio::test]
-async fn strata_store_kind_upstream_failure_is_an_error() {
+async fn strata_store_lookup_failure_is_an_error() {
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
     let e = strata(&format!("http://127.0.0.1:{port}"))
-        .store_kind(Uuid::from_u128(0xA), Uuid::from_u128(1))
+        .store(Uuid::from_u128(0xA), Uuid::from_u128(1))
         .await
         .unwrap_err();
     assert_eq!(e.code(), "upstream_unavailable");

@@ -5,6 +5,7 @@ pub mod audio;
 pub mod bundle;
 pub mod detect;
 pub mod discover;
+pub mod events;
 pub mod figures;
 pub mod page_images;
 pub mod retract;
@@ -117,7 +118,7 @@ impl Ctx {
     /// Builds every client from `cfg` on a lazily connecting pool: no I/O, no migrations (`serve`
     /// applies them, retrying, once the API is listening).
     pub fn from_config(cfg: Config) -> Result<Ctx> {
-        let pool = crate::db::connect_lazy(&cfg.database_url)?;
+        let pool = crate::db::connect_lazy(&cfg.database_url, cfg.workers)?;
         Ctx::with_pool(pool, cfg)
     }
 

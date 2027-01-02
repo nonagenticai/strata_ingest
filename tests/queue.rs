@@ -105,6 +105,7 @@ fn step_kinds_round_trip_with_stages() {
         (StepKind::Bundle, "bundle", 60),
         (StepKind::Deliver, "deliver", 70),
         (StepKind::Retract, "retract", 80),
+        (StepKind::RemoveApproved, "remove_approved", 80),
     ];
     for (kind, s, stage) in all {
         assert_eq!(kind.as_str(), s);
@@ -1171,5 +1172,74 @@ async fn migrate_subcommand_needs_only_database_url() {
         String::from_utf8_lossy(&unset.stderr).contains("STRATA_INGEST_DATABASE_URL"),
         "names the missing variable: {}",
         String::from_utf8_lossy(&unset.stderr)
+    );
+}
+
+/// Migration 0013 needs locks on tables in use: it gives up after 5 s instead of blocking all who
+/// come after it, leaves nothing behind, and a later attempt applies it.
+#[tokio::test]
+async fn migration_0013_gives_up_on_a_locked_table_and_is_tried_again() {
+    let db = TestDb::start().await;
+    sqlx::raw_sql(
+        "DROP TABLE source_event_keys, source_events, source_removals, source_sitemaps;
+         ALTER TABLE source_items DROP COLUMN by_event, DROP COLUMN source_run, DROP COLUMN run_at;
+         DELETE FROM _sqlx_migrations WHERE version = 13;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut writer = db.pool.begin().await.unwrap();
+    sqlx::raw_sql("LOCK TABLE ingest_jobs IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let attempt = tokio::time::timeout(
+        Duration::from_secs(30),
+        strata_ingest::db::migrate(&db.pool),
+    );
+    let e = attempt
+        .await
+        .expect("gives up by itself")
+        .expect_err("the table is locked");
+    assert!(format!("{e:?}").contains("lock timeout"), "{e:?}");
+    let left: Option<String> = sqlx::query_scalar("SELECT to_regclass('source_events')::text")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, None);
+
+    let pool = db.pool.clone();
+    let startup = tokio::spawn(async move {
+        strata_ingest::db::migrate_with_retry(&pool, Duration::from_secs(60)).await
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    writer.rollback().await.unwrap();
+    startup
+        .await
+        .unwrap()
+        .expect("applied once the lock is gone");
+    // The failed attempts leave no lock that keeps another replica waiting.
+    let replica = strata_ingest::db::connect(&db.url);
+    let replica = tokio::time::timeout(Duration::from_secs(20), replica).await;
+    replica.expect("no lock is left").expect("connects");
+}
+
+/// An image that does not know migration 0013 refuses to start on a database that has it.
+#[tokio::test]
+async fn an_image_without_migration_0013_does_not_start_after_it() {
+    let db = TestDb::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let all = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    for file in std::fs::read_dir(all).unwrap() {
+        let file = file.unwrap();
+        if file.file_name().to_str().unwrap() < "0013" {
+            std::fs::copy(file.path(), dir.path().join(file.file_name())).unwrap();
+        }
+    }
+    let earlier = sqlx::migrate::Migrator::new(dir.path()).await.unwrap();
+    let e = earlier.run(&db.pool).await.expect_err("13 is missing");
+    assert!(
+        matches!(e, sqlx::migrate::MigrateError::VersionMissing(13)),
+        "{e}"
     );
 }

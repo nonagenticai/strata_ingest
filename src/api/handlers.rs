@@ -30,7 +30,7 @@ pub(super) fn bad(msg: impl Into<String>) -> IngestError {
     IngestError::BadRequest(msg.into())
 }
 
-fn path_id(p: std::result::Result<Path<Uuid>, PathRejection>) -> Result<Uuid> {
+pub(super) fn path_id(p: std::result::Result<Path<Uuid>, PathRejection>) -> Result<Uuid> {
     p.map(|Path(id)| id)
         .map_err(|e| bad(format!("invalid id in path: {}", e.body_text())))
 }
@@ -183,12 +183,15 @@ pub async fn create_jobs(
     Ok((StatusCode::ACCEPTED, Json(body)))
 }
 
-/// A job's target store must be a leaf of the caller's tenant in strata (one lookup, no DB). The
-/// job paths then call [`super::store_providers::record_lineage`] right before creating the job.
+/// A job's target store must be one of the caller's tenant in strata (one lookup, no DB), leaf or
+/// router: strata turns a full leaf into a router under the same id and goes on taking its
+/// documents. An older strata refuses every delivery to a router, so the job is refused here,
+/// before any work is paid for. The job paths then call [`super::store_providers::record_lineage`] right
+/// before creating the job.
 pub(super) async fn validate_store(ctx: &Ctx, tenant: Uuid, store: Uuid) -> Result<()> {
-    match ctx.strata.store_kind(tenant, store).await? {
+    match ctx.strata.store(tenant, store).await? {
         None => Err(IngestError::UnknownStore),
-        Some(kind) if kind == "leaf" => Ok(()),
+        Some(s) if s.takes_documents() => Ok(()),
         Some(_) => Err(IngestError::InvalidTarget),
     }
 }

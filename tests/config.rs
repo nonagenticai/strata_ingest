@@ -423,6 +423,7 @@ fn config_defaults() {
     assert!(cfg.database_url.contains(":5441/strata_ingest"));
     assert!(cfg.webscraper_token.is_none());
     assert_eq!(cfg.workers, 4);
+    assert!(!cfg.source_events);
     assert_eq!(cfg.tokens.len(), 1);
     assert_eq!(cfg.tokens[0].0, Uuid::parse_str(TENANT).unwrap());
     assert_eq!(cfg.tokens[0].1.expose(), "api-token-SECRET");

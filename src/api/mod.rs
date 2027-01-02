@@ -12,6 +12,8 @@ pub mod auth;
 pub mod handlers;
 pub mod health;
 pub mod reingest_copy;
+pub mod removals;
+pub mod source_events;
 pub mod sources;
 pub mod store_providers;
 pub mod upload;
@@ -34,6 +36,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::error::{IngestError, Result};
+use crate::limits::EVENT_MAX_BYTES;
 use crate::pipeline::Ctx;
 
 /// Room for the multipart framing and the non-file fields on top of one maximal file.
@@ -136,7 +139,30 @@ pub fn router_gated(ctx: Arc<Ctx>, opts: ApiOpts, ready: Arc<AtomicBool>) -> Rou
         opts,
         ready: ready.clone(),
     };
-    Router::new()
+    let events_on = state.ctx.cfg.source_events;
+    // The one route for callers without a bearer token: an event is signed with a key of its source.
+    // It stands outside the layers below; every other path falls through to them.
+    let events = events_on.then(|| {
+        Router::new()
+            .route("/api/sources/{id}/events", post(source_events::receive))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                ready.clone(),
+                readiness_gate,
+            ))
+            .layer(DefaultBodyLimit::max(EVENT_MAX_BYTES))
+            .layer(TraceLayer::new_for_http())
+    });
+    let keys = Router::new()
+        .route(
+            "/api/sources/{id}/event-keys",
+            get(source_events::list_keys).post(source_events::create_key),
+        )
+        .route(
+            "/api/sources/{id}/event-keys/{key}",
+            axum::routing::delete(source_events::delete_key),
+        );
+    let main = Router::new()
         .route(
             "/api/ingest/jobs",
             post(handlers::create_jobs).get(handlers::list_jobs),
@@ -169,7 +195,12 @@ pub fn router_gated(ctx: Arc<Ctx>, opts: ApiOpts, ready: Arc<AtomicBool>) -> Rou
             "/api/stores/{id}/reingest-copy/{job}",
             get(reingest_copy::get_reingest_copy),
         )
+        .route(
+            "/api/ingest/jobs/{id}/removals",
+            get(removals::list).post(removals::approve),
+        )
         .route("/health", get(handlers::health))
+        .merge(if events_on { keys } else { Router::new() })
         .with_state(state)
         // Inside the auth layer: unauthenticated requests still get 401, not a hint.
         .layer(axum::middleware::from_fn_with_state(ready, readiness_gate))
@@ -184,7 +215,11 @@ pub fn router_gated(ctx: Arc<Ctx>, opts: ApiOpts, ready: Arc<AtomicBool>) -> Rou
         .layer(RequestBodyLimitLayer::new(limit))
         // tower-http answers 413 in plain text; rewrite it into the standard JSON error body.
         .layer(map_response(json_413))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http());
+    match events {
+        Some(events) => events.fallback_service(main),
+        None => main,
+    }
 }
 
 /// Rewrites any 413 into `{"error":{"code":"payload_too_large",...}}`.

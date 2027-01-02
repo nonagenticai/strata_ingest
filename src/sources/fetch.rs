@@ -15,7 +15,10 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue, LOCATION};
+use reqwest::StatusCode;
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION,
+};
 
 use super::SourceError;
 use crate::config::Secret;
@@ -83,11 +86,52 @@ impl Auth {
 pub struct Fetched {
     pub body: Bytes,
     pub content_type: Option<String>,
+    /// The address that answered, after redirects.
+    pub final_url: String,
+    /// Only a strong one.
+    pub etag: Option<String>,
+}
+
+/// Longest `ETag` kept.
+const MAX_ETAG_BYTES: usize = 1024;
+
+/// A strong `ETag`: its server says that the same one means the same bytes. A weak one (`W/`) and
+/// `Last-Modified` promise less, and servers get the latter wrong.
+fn strong_etag(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(ETAG)?.to_str().ok()?;
+    (v.len() <= MAX_ETAG_BYTES && v.len() > 2 && v.starts_with('"') && v.ends_with('"'))
+        .then(|| v.to_string())
+}
+
+/// An answer had before: what [`fetch_if_changed`] compares with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    /// The address that answered; the `ETag` means nothing to another one.
+    pub url: String,
+    pub etag: String,
 }
 
 /// GETs `url` under the guard (module docs). Errors carry no credential.
 pub async fn fetch(url: &url::Url, auth: &Auth, opts: &FetchOpts) -> Result<Fetched, SourceError> {
-    let r = match tokio::time::timeout(opts.timeout, fetch_hops(url, auth, opts)).await {
+    fetch_if_changed(url, auth, opts, None)
+        .await?
+        .ok_or_else(|| {
+            SourceError::invalid(
+                "fetch_failed",
+                "the source answered 304 to an unconditional request",
+            )
+        })
+}
+
+/// [`fetch`], asking only for something newer than `known`; `None` when the answer is still that
+/// one (304 Not Modified).
+pub async fn fetch_if_changed(
+    url: &url::Url,
+    auth: &Auth,
+    opts: &FetchOpts,
+    known: Option<&Known>,
+) -> Result<Option<Fetched>, SourceError> {
+    let r = match tokio::time::timeout(opts.timeout, fetch_hops(url, auth, opts, known)).await {
         Ok(r) => r,
         Err(_) => Err(SourceError::retryable(
             "fetch_timeout",
@@ -112,7 +156,12 @@ fn blocked() -> SourceError {
     )
 }
 
-async fn fetch_hops(url: &url::Url, auth: &Auth, opts: &FetchOpts) -> Result<Fetched, SourceError> {
+async fn fetch_hops(
+    url: &url::Url,
+    auth: &Auth,
+    opts: &FetchOpts,
+    known: Option<&Known>,
+) -> Result<Option<Fetched>, SourceError> {
     let origin = url.origin();
     let mut current = url.clone();
     for hop in 0..=MAX_REDIRECTS {
@@ -146,8 +195,15 @@ async fn fetch_hops(url: &url::Url, auth: &Auth, opts: &FetchOpts) -> Result<Fet
         {
             req = req.header(name, value);
         }
+        let known = known.filter(|k| k.url == checked.as_str());
+        if let Some(known) = known {
+            req = req.header(IF_NONE_MATCH, known.etag.as_str());
+        }
         let resp = req.send().await.map_err(transport)?;
         let status = resp.status();
+        if status == StatusCode::NOT_MODIFIED && known.is_some() {
+            return Ok(None);
+        }
         if status.is_redirection() {
             let next = resp
                 .headers()
@@ -183,6 +239,7 @@ async fn fetch_hops(url: &url::Url, auth: &Auth, opts: &FetchOpts) -> Result<Fet
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let etag = strong_etag(resp.headers());
         let too_large = || {
             SourceError::invalid(
                 "too_large",
@@ -201,10 +258,12 @@ async fn fetch_hops(url: &url::Url, auth: &Auth, opts: &FetchOpts) -> Result<Fet
             }
             body.extend_from_slice(&chunk);
         }
-        return Ok(Fetched {
+        return Ok(Some(Fetched {
             body: body.freeze(),
             content_type,
-        });
+            final_url: checked.to_string(),
+            etag,
+        }));
     }
     Err(SourceError::invalid(
         "too_many_redirects",
