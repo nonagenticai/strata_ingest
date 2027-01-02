@@ -706,19 +706,23 @@ mod tests {
         assert_eq!(m.state.token_calls(), 1);
 
         // A leeway longer than the lifetime makes every lookup fetch a fresh token.
-        let c = TenantLicenceChecker::with_options(
-            &m.cfg,
-            LICENCE_CACHE_TTL,
-            LICENCE_CACHE_MAX,
-            Duration::from_secs(3600),
-        )
-        .unwrap();
+        let long_leeway = |cfg: &TenantLicenceCfg| {
+            TenantLicenceChecker::with_options(
+                cfg,
+                LICENCE_CACHE_TTL,
+                LICENCE_CACHE_MAX,
+                Duration::from_secs(3600),
+            )
+            .unwrap()
+        };
+        let c = long_leeway(&m.cfg);
         assert_eq!(c.check(uuid(TENANT_A)).await, Ok(()));
-        assert_eq!(c.check(uuid(TENANT_A)).await, Ok(()));
+        assert_eq!(c.check(uuid(TENANT_B)).await, Err(LicenceError::Invalid));
         assert_eq!(m.state.token_calls(), 3);
 
         // A failed refresh fails closed.
         m.state.token_fail.store(true, Ordering::SeqCst);
+        let c = long_leeway(&m.cfg);
         assert_eq!(
             c.check(uuid(TENANT_A)).await,
             Err(LicenceError::Unavailable)
