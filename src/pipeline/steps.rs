@@ -887,7 +887,9 @@ async fn convert_pdf_windows(
     }
     missing.sort_unstable();
     missing.dedup();
-    if markdown.trim().is_empty() {
+    // Pages, not text: a one-page scan is blank here (no page break either) and still needs OCR.
+    // A document that stays blank after OCR is refused by Bundle (`empty_bundle`).
+    if !any {
         return Err(err(
             ErrorClass::InvalidRequest,
             "empty_conversion",
