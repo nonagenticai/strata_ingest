@@ -96,11 +96,7 @@ fn is_no_active_licence(body: &[u8]) -> bool {
 /// The verdict on one `200` answer of `GET /licenses/active` for `asked`: same rules as
 /// licence introspection (`api::auth`): active, an app that is not revoked, an app key this
 /// service accepts, and the tenant that was asked about.
-fn judge_answer(
-    body: &ActiveLicence,
-    asked: Uuid,
-    app_keys: &[String],
-) -> Result<(), LicenceError> {
+fn judge_answer(body: &ActiveLicence, asked: Uuid, app_keys: &[String]) -> Verdict {
     if !body.active {
         return Err(LicenceError::Invalid);
     }
@@ -131,7 +127,7 @@ pub async fn check_event_tenant(
     tenant: Uuid,
     static_tenant: bool,
     lookup: Option<&TenantLicenceChecker>,
-) -> Result<(), LicenceError> {
+) -> Verdict {
     if static_tenant {
         return Ok(());
     }
@@ -146,6 +142,12 @@ struct CachedToken {
     expiry: Instant,
 }
 
+/// One tenant's cached answer: allowed or refused.
+type Verdict = Result<(), LicenceError>;
+
+/// Cached verdict with the instant it was stored.
+type Cache = HashMap<Uuid, (Verdict, Instant)>;
+
 /// Client for the licences service's `GET /licenses/active`, with the service-account token
 /// cache and the bounded tenant-verdict cache (positive and negative).
 pub struct TenantLicenceChecker {
@@ -154,7 +156,7 @@ pub struct TenantLicenceChecker {
     ttl: Duration,
     max: usize,
     token_leeway: Duration,
-    cache: Mutex<HashMap<Uuid, (Result<(), LicenceError>, Instant)>>,
+    cache: Mutex<Cache>,
     token: tokio::sync::Mutex<Option<CachedToken>>,
 }
 
@@ -189,7 +191,7 @@ impl TenantLicenceChecker {
 
     /// `Ok(())` when `tenant` holds an active licence for an accepted app, from the cache or
     /// the licences service.
-    pub async fn check(&self, tenant: Uuid) -> Result<(), LicenceError> {
+    pub async fn check(&self, tenant: Uuid) -> Verdict {
         if let Some(v) = self.cached(&tenant) {
             return v;
         }
@@ -198,7 +200,7 @@ impl TenantLicenceChecker {
         v
     }
 
-    fn cached(&self, tenant: &Uuid) -> Option<Result<(), LicenceError>> {
+    fn cached(&self, tenant: &Uuid) -> Option<Verdict> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         match cache
             .get(tenant)
@@ -213,7 +215,7 @@ impl TenantLicenceChecker {
         }
     }
 
-    fn store(&self, tenant: Uuid, v: Result<(), LicenceError>) {
+    fn store(&self, tenant: Uuid, v: Verdict) {
         if matches!(v, Err(LicenceError::Unavailable)) {
             return;
         }
@@ -290,7 +292,7 @@ impl TenantLicenceChecker {
         Ok(body.access_token)
     }
 
-    async fn lookup(&self, tenant: Uuid) -> Result<(), LicenceError> {
+    async fn lookup(&self, tenant: Uuid) -> Verdict {
         let token = self.bearer().await?;
         let tenant_id = tenant.to_string();
         for app_key in &self.cfg.app_keys {
