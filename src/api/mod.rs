@@ -16,6 +16,7 @@ pub mod removals;
 pub mod source_events;
 pub mod sources;
 pub mod store_providers;
+pub mod tenant_licence;
 pub mod upload;
 
 use std::future::Future;
@@ -79,6 +80,9 @@ pub struct AppState {
     pub uploads: Arc<tokio::sync::Semaphore>,
     /// The database is reachable and migrated: job routes are served (else 503 `not_ready`).
     pub ready: Arc<AtomicBool>,
+    /// Tenant licence lookup for signed source events (only when
+    /// `STRATA_INGEST_LICENSE_ACTIVE_URL` is configured).
+    pub licence_tenant: Option<Arc<tenant_licence::TenantLicenceChecker>>,
 }
 
 /// How long a refused request's remaining body (503 `busy` / `not_ready`, an upload error) is
@@ -123,6 +127,12 @@ pub fn router_gated(ctx: Arc<Ctx>, opts: ApiOpts, ready: Arc<AtomicBool>) -> Rou
             auth::LicenceIntrospector::new(c).expect("licence introspect HTTP client builds")
         });
     let tokens = auth::Auth::new(auth::ApiTokens::new(&ctx.cfg.tokens), licence);
+    let licence_tenant = ctx.cfg.licence_lookup.as_ref().map(|c| {
+        Arc::new(
+            tenant_licence::TenantLicenceChecker::new(c)
+                .expect("tenant licence lookup HTTP client builds"),
+        )
+    });
     let limit = usize::try_from(
         ctx.cfg
             .limits
@@ -138,6 +148,7 @@ pub fn router_gated(ctx: Arc<Ctx>, opts: ApiOpts, ready: Arc<AtomicBool>) -> Rou
         )),
         opts,
         ready: ready.clone(),
+        licence_tenant,
     };
     let events_on = state.ctx.cfg.source_events;
     // The one route for callers without a bearer token: an event is signed with a key of its source.

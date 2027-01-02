@@ -118,6 +118,7 @@ fn config(db: &TestDb, storage: &FakeStorage, docling: &str, strata: &str) -> Co
         database_url: db.url.clone(),
         bind: "127.0.0.1:0".parse().unwrap(),
         licence: None,
+        licence_lookup: None,
         source_events: false,
         tokens: vec![
             (tenant_a(), Secret::new(TOKEN_A)),

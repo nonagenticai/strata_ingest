@@ -382,9 +382,14 @@ pub struct Config {
     /// `STRATA_INGEST_LICENSE_INTROSPECT_URL` (+ `STRATA_INGEST_LICENSE_APP_KEYS`): a bearer that
     /// matches no static token is introspected as a licence token. `None`: static tokens only.
     pub licence: Option<LicenceCfg>,
+    /// `STRATA_INGEST_LICENSE_ACTIVE_URL` (+ `STRATA_INGEST_LICENSE_TOKEN_URL`,
+    /// `_CLIENT_ID`, `_CLIENT_SECRET`): a signed source event's tenant is looked up in the
+    /// licences service by id (`api::tenant_licence`). `None`: only static-token tenants can
+    /// send events.
+    pub licence_lookup: Option<TenantLicenceCfg>,
     /// `STRATA_INGEST_SOURCE_EVENTS` (default `false`): the routes of source events and the work on
-    /// them (`api::source_events`). Off until an event can be checked against the tenant's licence:
-    /// it carries no bearer token to check.
+    /// them (`api::source_events`). Every signed event checks its tenant's licence first
+    /// (`api::tenant_licence`).
     pub source_events: bool,
 }
 
@@ -412,26 +417,97 @@ impl LicenceCfg {
     /// `None` when `STRATA_INGEST_LICENSE_INTROSPECT_URL` is unset or empty.
     pub fn from_map(env: &HashMap<String, String>) -> Result<Option<Self>> {
         const URL_KEY: &str = "STRATA_INGEST_LICENSE_INTROSPECT_URL";
-        const KEYS_KEY: &str = "STRATA_INGEST_LICENSE_APP_KEYS";
         if get(env, URL_KEY).is_none() {
             return Ok(None);
         }
         let introspect_url = url(env, URL_KEY, "")?;
-        let app_keys: Vec<String> = get(env, KEYS_KEY)
-            .unwrap_or(DEFAULT_LICENSE_APP_KEYS)
-            .split(',')
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(str::to_string)
-            .collect();
-        if app_keys.is_empty() {
-            return Err(config_err(format!(
-                "{KEYS_KEY} must name at least one app key"
-            )));
-        }
+        let app_keys = license_app_keys(env)?;
         Ok(Some(Self {
             introspect_url,
             app_keys,
+        }))
+    }
+}
+
+/// `STRATA_INGEST_LICENSE_APP_KEYS`: comma-separated app keys whose active licences grant
+/// access; default [`DEFAULT_LICENSE_APP_KEYS`]. Empty is a config error.
+fn license_app_keys(env: &HashMap<String, String>) -> Result<Vec<String>> {
+    const KEYS_KEY: &str = "STRATA_INGEST_LICENSE_APP_KEYS";
+    let app_keys: Vec<String> = get(env, KEYS_KEY)
+        .unwrap_or(DEFAULT_LICENSE_APP_KEYS)
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .collect();
+    if app_keys.is_empty() {
+        return Err(config_err(format!(
+            "{KEYS_KEY} must name at least one app key"
+        )));
+    }
+    Ok(app_keys)
+}
+
+/// Tenant-licence lookup for signed source events (`src/api/tenant_licence.rs`): the licences
+/// service's `GET /licenses/active` URL and this service's own Keycloak service-account
+/// credential (OAuth2 client credentials), which the licences service must admit for a
+/// cross-tenant read (realm role `service-internal`, `onboarding-internal` or `license-admin`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct TenantLicenceCfg {
+    pub active_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: Secret,
+    pub app_keys: Vec<String>,
+}
+
+impl fmt::Debug for TenantLicenceCfg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantLicenceCfg")
+            .field("active_url", &redact_url(&self.active_url))
+            .field("token_url", &redact_url(&self.token_url))
+            .field("client_id", &self.client_id)
+            .field("client_secret", &self.client_secret)
+            .field("app_keys", &self.app_keys)
+            .finish()
+    }
+}
+
+impl TenantLicenceCfg {
+    /// `None` when `STRATA_INGEST_LICENSE_ACTIVE_URL` is unset or empty. The URL without all
+    /// three credential variables, or any of them without the URL, is a startup error.
+    pub fn from_map(env: &HashMap<String, String>) -> Result<Option<Self>> {
+        const URL_KEY: &str = "STRATA_INGEST_LICENSE_ACTIVE_URL";
+        const TOKEN_KEY: &str = "STRATA_INGEST_LICENSE_TOKEN_URL";
+        const ID_KEY: &str = "STRATA_INGEST_LICENSE_CLIENT_ID";
+        const SECRET_KEY: &str = "STRATA_INGEST_LICENSE_CLIENT_SECRET";
+        if get(env, URL_KEY).is_none() {
+            for key in [TOKEN_KEY, ID_KEY, SECRET_KEY] {
+                if get(env, key).is_some() {
+                    return Err(config_err(format!("{key} needs {URL_KEY} to be set")));
+                }
+            }
+            return Ok(None);
+        }
+        let active_url = url(env, URL_KEY, "")?;
+        if get(env, TOKEN_KEY).is_none() {
+            return Err(config_err(format!(
+                "{TOKEN_KEY} is required when {URL_KEY} is set"
+            )));
+        }
+        let token_url = url(env, TOKEN_KEY, "")?;
+        let client_id = get(env, ID_KEY)
+            .ok_or_else(|| config_err(format!("{ID_KEY} is required when {URL_KEY} is set")))?
+            .to_string();
+        let client_secret = get(env, SECRET_KEY)
+            .map(Secret::new)
+            .ok_or_else(|| config_err(format!("{SECRET_KEY} is required when {URL_KEY} is set")))?;
+        Ok(Some(Self {
+            active_url,
+            token_url,
+            client_id,
+            client_secret,
+            app_keys: license_app_keys(env)?,
         }))
     }
 }
@@ -615,6 +691,7 @@ impl fmt::Debug for Config {
             .field("provider_key", &self.provider_key)
             .field("metering", &self.metering)
             .field("licence", &self.licence)
+            .field("licence_lookup", &self.licence_lookup)
             .finish()
     }
 }
@@ -677,6 +754,7 @@ impl Config {
             },
             metering: crate::metering::MeteringCfg::from_map(env)?,
             licence: LicenceCfg::from_map(env)?,
+            licence_lookup: TenantLicenceCfg::from_map(env)?,
             source_events: parse(env, "STRATA_INGEST_SOURCE_EVENTS", false)?,
         };
         if cfg.workers == 0 {

@@ -41,6 +41,17 @@ pub enum IngestError {
     /// A correctly signed event whose timestamp is too far from this clock: 401 `event_expired`.
     #[error("the event's timestamp is more than {0} s from the time here; sign it again")]
     EventExpired(i64),
+    /// A signed source event's tenant holds no active licence for this service: 401
+    /// `unauthorized`, the status an invalid licence gets on a bearer token.
+    #[error("no active licence for this tenant")]
+    LicenceNotActive,
+    /// The tenant's active licence is for an app this service does not accept: 403
+    /// `licence_app_not_allowed`.
+    #[error("the licence does not grant access to this service")]
+    LicenceAppNotAllowed,
+    /// The tenant licence lookup could not answer: 503 `licence_unavailable` (fail closed).
+    #[error("{0}")]
+    LicenceUnavailable(&'static str),
     /// An event names pages that were read with a credential, and brings none: 409
     /// `credential_required`. Nothing was recorded.
     #[error("credential required: {0}")]
@@ -124,8 +135,10 @@ impl IngestError {
             IngestError::UnsupportedSourceKind(_) => "unsupported_source_kind",
             IngestError::PayloadTooLarge => "payload_too_large",
             IngestError::RequestTimeout(_) => "request_timeout",
-            IngestError::Unauthorized => "unauthorized",
+            IngestError::Unauthorized | IngestError::LicenceNotActive => "unauthorized",
             IngestError::EventExpired(_) => "event_expired",
+            IngestError::LicenceAppNotAllowed => "licence_app_not_allowed",
+            IngestError::LicenceUnavailable(_) => "licence_unavailable",
             IngestError::CredentialRequired(_) => "credential_required",
             IngestError::OutOfScope(_) => "out_of_scope",
             IngestError::NewerRun => "newer_run",
@@ -161,7 +174,10 @@ impl IngestError {
             IngestError::BadRequest(_) => 400,
             IngestError::PayloadTooLarge => 413,
             IngestError::RequestTimeout(_) => 408,
-            IngestError::Unauthorized | IngestError::EventExpired(_) => 401,
+            IngestError::Unauthorized
+            | IngestError::EventExpired(_)
+            | IngestError::LicenceNotActive => 401,
+            IngestError::LicenceAppNotAllowed => 403,
             IngestError::Conflict(_)
             | IngestError::CredentialRequired(_)
             | IngestError::PackPublished(_)
@@ -173,7 +189,8 @@ impl IngestError {
             IngestError::Upstream { .. } => 502,
             IngestError::Busy { .. }
             | IngestError::NotReady
-            | IngestError::ProviderKeyUnavailable(_) => 503,
+            | IngestError::ProviderKeyUnavailable(_)
+            | IngestError::LicenceUnavailable(_) => 503,
             IngestError::Config(_)
             | IngestError::Db(_)
             | IngestError::Migrate(_)
@@ -374,6 +391,22 @@ mod tests {
         let (s, v) = parts(IngestError::Db(sqlx::Error::PoolTimedOut)).await;
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(v["error"]["message"], INTERNAL_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn licence_errors_match_the_bearer_licence_codes() {
+        let (s, v) = parts(IngestError::LicenceNotActive).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_shape(&v, "unauthorized");
+        let (s, v) = parts(IngestError::LicenceAppNotAllowed).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_shape(&v, "licence_app_not_allowed");
+        let (s, v) = parts(IngestError::LicenceUnavailable(
+            "licence check unavailable, try again",
+        ))
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_shape(&v, "licence_unavailable");
     }
 
     #[test]

@@ -42,6 +42,7 @@ fn config(db: &TestDb, storage: &FakeStorage, webscraper: &str) -> Config {
         database_url: db.url.clone(),
         bind: "127.0.0.1:0".parse().unwrap(),
         licence: None,
+        licence_lookup: None,
         source_events: false,
         tokens: vec![(tenant(), Secret::new("api-token"))],
         storage_url: storage.url.clone(),

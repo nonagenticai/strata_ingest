@@ -319,11 +319,21 @@ curl -H "$H" -F store_id=$STORE -F 'topic_keys=["hr/leave"]' -F 'supersedes=["hr
 
 ### Source events (`/api/sources/{id}/events`)
 **Off by default** (`STRATA_INGEST_SOURCE_EVENTS=true` switches it on). Off, these routes do not exist (`404`, and `401`
-without a bearer token, as for any unknown path) and accepted events wait. The reason: every other route checks the
-caller's licence through its bearer token, and an event has none, so a tenant whose licence ended could go on sending
-them. Switch it on only when every replica runs a version that has it: an older one fails the jobs of events.
-Before it is switched on this service needs a way to ask the licences service about a tenant by id (an identity of
-its own there, and the address of that lookup), and a rule for tenants with a static token, which have no licence.
+without a bearer token, as for any unknown path) and accepted events wait. Switch it on only when every replica runs a
+version that has it: an older one fails the jobs of events.
+
+An event carries no bearer token, so its tenant is checked before the event is recorded (after the signature and
+timestamp). A tenant named in `API_TOKENS` has a static token and no licence in the licences service; its events are
+allowed without a lookup. Every other tenant must hold an active licence (stored active, started and unexpired) for an
+app key in `LICENSE_APP_KEYS`, asked of the licences service's `GET /licenses/active?tenant_id=<uuid>&app_key=<key>`
+(`LICENSE_ACTIVE_URL`) with this service's own Keycloak service-account token (`LICENSE_TOKEN_URL`,
+`LICENSE_CLIENT_ID`, `LICENSE_CLIENT_SECRET`, OAuth2 client credentials; the account needs a realm role the licences
+service admits for a cross-tenant lookup: `service-internal`, `onboarding-internal` or `license-admin`). Answers match
+the bearer licence check: no active licence is `401 unauthorized`; an active licence of another app is `403
+licence_app_not_allowed`; lookup failure, refusal of the service credential, or no lookup configured for a non-static
+tenant is `503 licence_unavailable` (fail closed). Active and negative answers are cached at most 60 s in a bounded
+cache keyed by tenant; failures are not cached. Without `LICENSE_ACTIVE_URL`, only static-token tenants can send
+events.
 
 The origin of a source says which pages changed or went, and only those are read, at once and before any crawl backlog.
 1. The tenant makes a signing key: `POST /api/sources/{id}/event-keys` `{"store_id"}` → `201` `{"key_id", "store_id",
@@ -503,9 +513,11 @@ print redacted config, non-zero on error), `migrate` (needs only `STRATA_INGEST_
 | `WEBSCRAPER_URL` / `WEBSCRAPER_TOKEN` | `http://127.0.0.1:9119` / none | |
 | `STRATA_URL` | `http://127.0.0.1:8090` | |
 | `LICENSE_INTROSPECT_URL` | none = static tokens only | licences service `POST /license/introspect` URL; a bearer matching no `API_TOKENS` entry is introspected as a licence token |
-| `LICENSE_APP_KEYS` | `strata-ingest` | comma-separated app keys whose active licences grant access |
+| `LICENSE_APP_KEYS` | `strata-ingest` | comma-separated app keys whose active licences grant access (bearer tokens and source events) |
+| `LICENSE_ACTIVE_URL` | none = no tenant lookup | licences service `GET /licenses/active` URL for signed source events' tenant check; requires the three lookup vars below |
+| `LICENSE_TOKEN_URL` / `LICENSE_CLIENT_ID` / `LICENSE_CLIENT_SECRET` | none | OAuth2 client-credentials token endpoint and this service's own service-account client for the tenant lookup (licences service role `service-internal`, `onboarding-internal` or `license-admin`); all three required with `LICENSE_ACTIVE_URL` |
 | `WORKERS` | `4` | the database pool holds twice as many connections and 8 more, per replica |
-| `SOURCE_EVENTS` | `false` | the routes of source events and the work on them (see "Source events" for what it needs first) |
+| `SOURCE_EVENTS` | `false` | the routes of source events and the work on them (see "Source events" for the tenant licence check) |
 | `MAX_UPLOAD_BYTES`, `MAX_PDF_PAGES`, `MAX_AUDIO_SECONDS`, `OCR_MIN_CHARS_PER_PAGE`, `FIGURE_MIN_BYTES`, `MAX_FIGURES_PER_JOB`, `AUDIO_SEGMENT_S`, `MAX_ATTEMPTS`, `MAX_OCR_INPUT_BYTES`, `DOCLING_OCR_ENGINE`, `MAX_REMOVAL_PERCENT` | 100 MiB, 500, 14400, 100, 8192, 200, 600, 10, 50 MiB, `easyocr`, 25 | `src/limits.rs` |
 
 Unprefixed (shared with the other billing emitters):
@@ -694,6 +706,8 @@ The code in this repository is Apache-2.0 and needs no licence key to build, tes
 Licence-token authentication is **optional**: it is off while
 `STRATA_INGEST_LICENSE_INTROSPECT_URL` is unset or empty, and static API tokens keep working.
 With the URL set, licence tokens are introspected against the licences service.
+Source events check their tenant's licence through `LICENSE_ACTIVE_URL` and this service's own
+service-account credential; with neither configured, only static-token tenants can send them.
 
 The licensing stack is public too — [`licenses`](https://github.com/nonagenticai/licenses) (entitlements, plans and tokens) and [`license-authz`](https://github.com/nonagenticai/license-authz) (the Envoy `ext_authz` enforcement point). Neither is required to run this code.
 

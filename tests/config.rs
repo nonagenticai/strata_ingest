@@ -785,3 +785,83 @@ fn config_has_no_router_unless_a_text_engine_is_named() {
     e.insert("STRATA_INGEST_OCR_ROUTER_TIEBREAK".into(), "vision".into());
     assert!(Config::from_map(&e).is_err());
 }
+
+#[test]
+fn tenant_licence_lookup_is_off_by_default_and_validated() {
+    let providers = TempFile::new("region = \"eu\"\n");
+    let mut e = full_env(&providers);
+    assert!(
+        Config::from_map(&e)
+            .expect("valid")
+            .licence_lookup
+            .is_none()
+    );
+
+    // A credential alone does not switch it on, and is refused as half-configuration.
+    e.insert(
+        "STRATA_INGEST_LICENSE_CLIENT_ID".into(),
+        "strata-ingest".into(),
+    );
+    let m = config_err(Config::from_map(&e));
+    assert!(m.contains("STRATA_INGEST_LICENSE_ACTIVE_URL"), "{m}");
+    e.remove("STRATA_INGEST_LICENSE_CLIENT_ID");
+
+    // The URL without the service credential is refused, naming the missing var.
+    e.insert(
+        "STRATA_INGEST_LICENSE_ACTIVE_URL".into(),
+        "http://licences.example:8544/licenses/active".into(),
+    );
+    let m = config_err(Config::from_map(&e));
+    assert!(m.contains("STRATA_INGEST_LICENSE_TOKEN_URL"), "{m}");
+    e.insert(
+        "STRATA_INGEST_LICENSE_TOKEN_URL".into(),
+        "http://auth.example/realms/secure-apps/protocol/openid-connect/token".into(),
+    );
+    let m = config_err(Config::from_map(&e));
+    assert!(m.contains("STRATA_INGEST_LICENSE_CLIENT_ID"), "{m}");
+    e.insert(
+        "STRATA_INGEST_LICENSE_CLIENT_ID".into(),
+        "strata-ingest".into(),
+    );
+    let m = config_err(Config::from_map(&e));
+    assert!(m.contains("STRATA_INGEST_LICENSE_CLIENT_SECRET"), "{m}");
+    e.insert(
+        "STRATA_INGEST_LICENSE_CLIENT_SECRET".into(),
+        "lookup-client-SECRET".into(),
+    );
+
+    let l = Config::from_map(&e)
+        .expect("valid")
+        .licence_lookup
+        .expect("on");
+    assert!(l.active_url.ends_with("/licenses/active"));
+    assert!(l.token_url.ends_with("/protocol/openid-connect/token"));
+    assert_eq!(l.client_id, "strata-ingest");
+    assert_eq!(l.client_secret.expose(), "lookup-client-SECRET");
+    assert_eq!(l.app_keys, vec!["strata-ingest".to_string()]);
+    let dbg = format!("{l:?}");
+    assert!(!dbg.contains("lookup-client-SECRET"), "{dbg}");
+
+    // App keys are shared with licence introspection.
+    e.insert(
+        "STRATA_INGEST_LICENSE_APP_KEYS".into(),
+        " strata-ingest , knowledge ".into(),
+    );
+    let l = Config::from_map(&e)
+        .expect("valid")
+        .licence_lookup
+        .expect("on");
+    assert_eq!(l.app_keys, vec!["strata-ingest", "knowledge"]);
+    e.insert("STRATA_INGEST_LICENSE_APP_KEYS".into(), " , ".into());
+    let m = config_err(Config::from_map(&e));
+    assert!(m.contains("STRATA_INGEST_LICENSE_APP_KEYS"), "{m}");
+    e.remove("STRATA_INGEST_LICENSE_APP_KEYS");
+
+    // A non-http lookup URL is refused by name.
+    e.insert(
+        "STRATA_INGEST_LICENSE_ACTIVE_URL".into(),
+        "licenses:8544/licenses/active".into(),
+    );
+    let m = config_err(Config::from_map(&e));
+    assert!(m.contains("STRATA_INGEST_LICENSE_ACTIVE_URL"), "{m}");
+}

@@ -6,8 +6,10 @@
 //! - `POST /api/sources/{id}/events`: for the origin, which has no bearer token. The request is
 //!   signed: `X-Strata-Key` (the key's id), `X-Strata-Timestamp` (Unix seconds) and
 //!   `X-Strata-Signature: v1=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>`. The key decides
-//!   tenant, store and source, so an event reaches nothing else. The same event sent again starts
-//!   nothing and answers how far it is.
+//!   tenant, store and source, so an event reaches nothing else. Before the event is recorded
+//!   the key's tenant must pass the licence rule (`api::tenant_licence`): a static-token tenant
+//!   is allowed, every other tenant needs an active licence for an accepted app, and the check
+//!   fails closed. The same event sent again starts nothing and answers how far it is.
 //!
 //! All of it is off unless `STRATA_INGEST_SOURCE_EVENTS` is `true` (`Config::source_events`).
 
@@ -26,9 +28,10 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use super::AppState;
-use super::auth::Tenant;
+use super::auth::{LicenceError, Tenant};
 use super::handlers::{bad, parse_options, parse_source_id, validate_store};
 use super::sources::take_secret;
+use super::tenant_licence;
 use crate::config::Secret;
 use crate::db::jobs::{self, Job, NewJob};
 use crate::db::source_credentials::Stored;
@@ -386,11 +389,36 @@ fn credential(
     Ok(Some((auth.kind.clone(), auth.marker()?, stored)))
 }
 
+/// The tenant licence rule for a signed event (`api::tenant_licence`): the key's tenant must be
+/// a static-token tenant or hold an active licence for an app in `STRATA_INGEST_LICENSE_APP_KEYS`.
+/// Same statuses and codes as the bearer licence check (`api::auth`): no active licence 401
+/// `unauthorized`, an active licence of another app 403 `licence_app_not_allowed`, lookup
+/// unavailable or not configured 503 `licence_unavailable` (fail closed).
+async fn authorize_tenant(s: &AppState, tenant: Uuid) -> Result<()> {
+    let static_tenant = s.ctx.cfg.tokens.iter().any(|(t, _)| *t == tenant);
+    let verdict =
+        tenant_licence::check_event_tenant(tenant, static_tenant, s.licence_tenant.as_deref())
+            .await;
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(LicenceError::Invalid) => Err(IngestError::LicenceNotActive),
+        Err(LicenceError::AppNotAllowed) => Err(IngestError::LicenceAppNotAllowed),
+        Err(LicenceError::Unavailable) => Err(IngestError::LicenceUnavailable(
+            if s.licence_tenant.is_none() {
+                "the tenant licence lookup is not configured"
+            } else {
+                "licence check unavailable, try again"
+            },
+        )),
+    }
+}
+
 /// `POST /api/sources/{id}/events` → 202 when the event is new, 200 when it was accepted before
 /// (nothing is started): `{event_id, job_id, status, error?, held?, items: [{url, status, error?}],
-/// refused: [{url, reason}]}`. 401 `unauthorized` | `event_expired`; 409 `credential_required`, or
-/// `conflict` for an `event_id` used for other pages; 413 `payload_too_large`; 422 `out_of_scope`
-/// when no page is of this source; 503 `busy`. Refused events are not remembered.
+/// refused: [{url, reason}]}`. 401 `unauthorized` | `event_expired`; 403
+/// `licence_app_not_allowed`; 409 `credential_required`, or `conflict` for an `event_id` used for
+/// other pages; 413 `payload_too_large`; 422 `out_of_scope` when no page is of this source; 503
+/// `busy` | `licence_unavailable`. Refused events are not remembered.
 pub async fn receive(
     State(s): State<AppState>,
     id: std::result::Result<Path<String>, PathRejection>,
@@ -404,6 +432,7 @@ pub async fn receive(
         _ => bad(e.body_text()),
     })?;
     let (key_id, key) = signed_by(ctx, &id, &headers, &body).await?;
+    authorize_tenant(&s.0, key.tenant).await?;
     let scope = Scope {
         tenant: key.tenant,
         store_id: key.store_id,

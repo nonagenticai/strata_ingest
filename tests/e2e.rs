@@ -471,6 +471,7 @@ async fn env_full(
         provider_key: None,
         metering: None,
         licence: None,
+        licence_lookup: None,
         source_events: false,
         workers: 2,
         // The production defaults: this suite is where they are checked (plan Task 11 Step 5).
